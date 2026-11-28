@@ -35,8 +35,7 @@ public static class InspectionRecipeResolver
     /// <summary>seamType → 레시피 id (§8.5.1 매핑표). wall_code 는 유효성(정본 10코드) 확인에만 쓰고
     /// 레시피 선택에는 관여하지 않는다 — 미정의 wall_code 는 null(계약 위반).
     /// UI 매핑 레퍼런스 등 request 없이 조회할 때 쓰는 경량 경로 — <see cref="TryResolve"/> 가 위임한다.
-    /// <paramref name="cross4RightWalls"/> = 타입을 밝히지 않은 구 "CROSS4" 를 T2 로 실행할 면
-    /// (<see cref="Cross4RightWalls"/>). 주지 않으면 전부 T1.</summary>
+    /// 십자 4갈래(CROSS4·T1~T4)는 모두 LINE 레시피다 — <paramref name="cross4RightWalls"/> 는 더 이상 쓰지 않는다(호출 호환용).</summary>
     public static string? ResolveRecipeId(SeamTypeKind seamType, string wallCode, IReadOnlySet<string>? cross4RightWalls = null)
     {
         // 면 자세는 레시피 선택에 쓰지 않는다 — 모든 seamType 이 면 자세-독립 단일(또는 회전별) 레시피다.
@@ -45,13 +44,10 @@ public static class InspectionRecipeResolver
         return seamType switch
         {
             SeamTypeKind.Line => RecipeIds.Line,
-            SeamTypeKind.Cross4T1 => RecipeIds.Cross4T1,
-            SeamTypeKind.Cross4T2 => RecipeIds.Cross4T2,
-            SeamTypeKind.Cross4T3 => RecipeIds.Cross4T3,
-            SeamTypeKind.Cross4T4 => RecipeIds.Cross4T4,
-            // "CROSS4"(타입 미구분) — ACS 가 그 십자의 타입을 밝히지 않았으면 레시피에 설정한 면별 기본값을 쓴다.
-            // 설정이 없는 면은 T1(구 L — 구 CROSS4 레시피의 설정을 양쪽에 그대로 옮겨 두었으므로 종전과 같은 동작).
-            SeamTypeKind.Cross => cross4RightWalls?.Contains(wallCode) == true ? RecipeIds.Cross4T2 : RecipeIds.Cross4T1,
+            // 십자 4갈래(CROSS4·T1~T4) — 십자 전용 레시피를 쓰지 않고 LINE 레시피로 수평 1라인 + 수직 1라인을 돈다
+            // (2026-11-28). 교차 라인은 오케스트레이터가 LINE 레시피의 교차 방향 프로필로 붙인다(Cross4LinePattern).
+            SeamTypeKind.Cross or SeamTypeKind.Cross4T1 or SeamTypeKind.Cross4T2
+                or SeamTypeKind.Cross4T3 or SeamTypeKind.Cross4T4 => RecipeIds.Line,
             SeamTypeKind.Cross3R0 => RecipeIds.Cross3R0,
             SeamTypeKind.Cross3R90 => RecipeIds.Cross3R90,
             SeamTypeKind.Cross3R180 => RecipeIds.Cross3R180,
