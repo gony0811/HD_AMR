@@ -24,6 +24,42 @@ public static class BundleTeach
     /// </summary>
     public const string Point2ReturnPoseKey = "bundle.point2ReturnPose";
 
+    /// <summary>점2 추정에 쓴 피치 횟수(int)와 도면 피치(double, mm) — 묶음 리더의 Peak2 이동이 남긴다.</summary>
+    public const string PitchCountKey = "bundle.pitchCount";
+    public const string DrawingPitchKey = "bundle.drawingPitchMm";
+
+    /// <summary>
+    /// 실측 피치 배율(double) = (점1→점2 실측 거리 ÷ 피치 횟수) ÷ 도면 피치. 리더가 좌표계를 잡을 때 계산하고
+    /// 팔로워에게 좌표계와 함께 넘긴다. 팔로워 원점 이동량(도면 진행 × 배율)과 LINE 티칭 경유점 X(× 배율)에 쓴다.
+    /// <para>실기 2026-11-28 PU L4-R02C22: 도면 254.6mm × 5 = 1273mm 인데 실측 1262.5mm(252.5mm/피치) — 도면 피치로
+    /// 옮기면 팔로워 원점이 마루에서 job 마다 ~2mm 씩 밀려 5번째에 +5.8mm, 티칭 끝 마루도 +2mm 넘어갔다.
+    /// 오늘 PU/SU 묶음 모두 1262~1265mm 로 같은 경향.</para>
+    /// </summary>
+    public const string PitchScaleKey = "bundle.pitchScale";
+
+    /// <summary>실측 피치 배율 허용 범위(±) — 넘으면 마루를 잘못 잡은 것으로 보고 도면 피치를 쓴다.</summary>
+    public const double MaxPitchScaleDeviation = 0.02;
+
+    /// <summary>
+    /// 실측 피치 배율을 계산한다. 입력이 비정상이거나 1 에서 <see cref="MaxPitchScaleDeviation"/> 넘게 벗어나면 Scale=null 과 사유.
+    /// </summary>
+    public static (double? Scale, double MeasuredPitchMm, string? Reason) ComputePitchScale(
+        double spanMm, int pitchCount, double drawingPitchMm)
+    {
+        if (pitchCount <= 0 || !(drawingPitchMm > 0) || !double.IsFinite(spanMm) || !(spanMm > 0))
+            return (null, 0, $"입력 없음(간격 {spanMm:0.0}mm, 피치 {drawingPitchMm:0.#}mm × {pitchCount}회)");
+        var measured = spanMm / pitchCount;
+        var scale = measured / drawingPitchMm;
+        if (Math.Abs(scale - 1) > MaxPitchScaleDeviation)
+            return (null, measured, $"실측 피치 {measured:0.0}mm 가 도면 {drawingPitchMm:0.#}mm 와 {(scale - 1) * 100:+0.0;-0.0}% 차이 " +
+                                    $"(허용 ±{MaxPitchScaleDeviation * 100:0}%) — 마루를 잘못 잡은 것으로 보고 도면 피치 사용");
+        return (scale, measured, null);
+    }
+
+    /// <summary>Bag 의 실측 피치 배율 — 없으면 null.</summary>
+    public static double? PitchScaleOf(SequenceContext context)
+        => context.Bag.TryGetValue(PitchScaleKey, out var v) && v is double s && double.IsFinite(s) && s > 0 ? s : null;
+
     public static bool IsActive(SequenceContext context)
         => context.Bag.TryGetValue(ActiveKey, out var v) && v is true
            && !(context.Bag.TryGetValue(DissolvedKey, out var d) && d is true);

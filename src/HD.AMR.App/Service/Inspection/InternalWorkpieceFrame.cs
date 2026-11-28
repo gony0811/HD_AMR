@@ -195,6 +195,38 @@ public static class InternalWorkpieceFrame
         }, lateral, normal, true);
     }
 
+    /// <summary>프레임 원점을 프레임 X 방향으로 <paramref name="alongMm"/> 만큼 옮긴 프레임(자세 유지).</summary>
+    public static double[] TranslateAlongXBy(double[] frameBase, double alongMm)
+    {
+        RequirePose(frameBase, nameof(frameBase));
+        var m = FrameMath.PoseToMatrix(frameBase);
+        return new[]
+        {
+            frameBase[0] + alongMm * m[0, 0], frameBase[1] + alongMm * m[1, 0], frameBase[2] + alongMm * m[2, 0],
+            frameBase[3], frameBase[4], frameBase[5],
+        };
+    }
+
+    /// <summary><paramref name="movedBase"/> 원점이 <paramref name="frameBase"/> 원점에서 프레임 X 방향으로 간 거리 [mm].</summary>
+    public static double AlongXOf(double[] frameBase, double[] movedBase)
+    {
+        RequirePose(frameBase, nameof(frameBase));
+        var m = FrameMath.PoseToMatrix(frameBase);
+        return (movedBase[0] - frameBase[0]) * m[0, 0] + (movedBase[1] - frameBase[1]) * m[1, 0] + (movedBase[2] - frameBase[2]) * m[2, 0];
+    }
+
+    /// <summary>
+    /// 묶음 팔로워의 프레임 X 이동량 [mm] — 도면 진행 거리 × 실측 피치 배율. 도면(맵) 진행을 알면 그 크기에 ACS 이동 방향의 부호를
+    /// 붙여 쓰고(BASE 환산 ACS 값은 AMR 위치·방향 오차를 먹으므로), 모르면 ACS 이동량을 그대로 배율만 곱한다.
+    /// ACS 이동량이 1mm 미만이면 방향을 알 수 없어 ACS 값을 그대로 돌려준다.
+    /// </summary>
+    public static double ScaledAlongMm(double acsAlongMm, double? mapAlongMm, double pitchScale)
+    {
+        if (Math.Abs(acsAlongMm) < 1.0 || !double.IsFinite(pitchScale) || pitchScale <= 0) return acsAlongMm;
+        var drawing = mapAlongMm is { } a && double.IsFinite(a) ? Math.Sign(acsAlongMm) * Math.Abs(a) : acsAlongMm;
+        return drawing * pitchScale;
+    }
+
     /// <summary>
     /// 맵(ACS 도면) 좌표로 본 이번 용접선 시작점의 위치 — 기준 용접선(시작→끝) 직선을 따라 간 거리와 직선에서 벗어난 거리 [mm].
     /// 맵 좌표는 AMR 위치 오차가 섞이지 않아 같은 줄인지 판단하는 데 쓴다. 입력은 m 단위 [x,y,z], 기준 용접선이 1mm 미만이면 null.

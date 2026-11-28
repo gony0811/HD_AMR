@@ -217,6 +217,8 @@ public class PeakApproachStep : ISequenceStep
             var configured = await WeldSequenceSupport.GetSignAsync(_param, WeldSequenceSupport.PitchDirKey);
             var (count, geom) = TaskBundlePlanner.PitchPlan(firstStart, firstEnd, point2, pitchMm);
             var sign = configured * geom;
+            context.Bag[BundleTeach.PitchCountKey] = count;
+            context.Bag[BundleTeach.DrawingPitchKey] = pitchMm;
             _logger.LogInformation(
                 "[Peak2 이동] 묶음 점2 추정 — 피치 {Pitch:0.#}mm × {N}회, 부호 {Sign:+0;-0} (기하 {Geom:+0;-0})",
                 pitchMm, count, sign, geom);

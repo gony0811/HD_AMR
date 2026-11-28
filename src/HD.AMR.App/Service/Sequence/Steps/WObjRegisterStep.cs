@@ -115,6 +115,25 @@ public class WObjRegisterStep : ISequenceStep
         var span = Math.Sqrt(
             Math.Pow(p2[0] - p1[0], 2) + Math.Pow(p2[1] - p1[1], 2) + Math.Pow(p2[2] - p1[2], 2));
 
+        // 묶음: 점1→점2 실측 거리로 피치 배율을 잡아 팔로워 이동·티칭 경유점 X 에 쓴다(BundleTeach.PitchScaleKey).
+        context.Bag.Remove(BundleTeach.PitchScaleKey);
+        if (BundleTeach.IsActive(context)
+            && context.Bag.TryGetValue(BundleTeach.PitchCountKey, out var cv) && cv is int pitchCount
+            && context.Bag.TryGetValue(BundleTeach.DrawingPitchKey, out var dv) && dv is double drawingPitch)
+        {
+            var (scale, measuredPitch, reason) = BundleTeach.ComputePitchScale(span, pitchCount, drawingPitch);
+            if (scale is { } k)
+            {
+                context.Bag[BundleTeach.PitchScaleKey] = k;
+                slopeNote += $" 실측 피치 {measuredPitch:0.0}mm(도면 {drawingPitch:0.#}mm, 배율 {k:0.0000}) — 팔로워 이동·경유점 X 에 적용.";
+                _logger.LogInformation(
+                    "내부 작업물 좌표계 묶음 실측 피치: {Span:0.0}mm ÷ {N} = {Measured:0.00}mm (도면 {Drawing:0.##}mm, 배율 {Scale:0.0000})",
+                    span, pitchCount, measuredPitch, drawingPitch, k);
+            }
+            else
+                _logger.LogWarning("내부 작업물 좌표계 묶음 실측 피치 미적용: {Reason}", reason);
+        }
+
         _logger.LogInformation(
             "내부 작업물 좌표계 계산: id {Id}, Top [{X1:0.0},{Y1:0.0},{Z1:0.0}], X+점 [{X2:0.0},{Y2:0.0},{Z2:0.0}], " +
             "간격 {Span:0.0}mm, 바닥 원점(점1 Z-{Height:0.0}, {Source}) [{Ox:0.0},{Oy:0.0},{Oz:0.0}], RPY [{Rx:0.00},{Ry:0.00},{Rz:0.00}]",

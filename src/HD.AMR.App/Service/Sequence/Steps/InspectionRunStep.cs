@@ -165,6 +165,18 @@ public class InspectionRunStep : ISequenceStep
             return StepResult.Fail(
                 $"티칭설정 '{profile.Name}' 경유점이 부족합니다({waypoints.Count}개, 2개 이상 필요).");
 
+        // 묶음 실측 피치 배율 — LINE 티칭은 도면 피치 한 칸(마루→마루)으로 교시돼 있어 X 를 같은 배율로 맞춘다.
+        // 팔로워 원점도 같은 배율로 옮기므로 끝 마루 점이 다음 job 시작 마루와 이어진다. CROSS 는 교차 패턴이라 손대지 않는다.
+        if (BundleTeach.PitchScaleOf(context) is { } pitchScale
+            && string.Equals(profile.SeamType, "LINE", StringComparison.OrdinalIgnoreCase))
+        {
+            var spanBefore = waypoints.Max(w => w.X) - waypoints.Min(w => w.X);
+            waypoints = ScaleWaypointsX(waypoints, pitchScale);
+            _logger.LogInformation(
+                "[검사 수행] 묶음 실측 피치 배율 {Scale:0.0000} 적용 — 경유점 X 길이 {Before:0.0} → {After:0.0}mm",
+                pitchScale, spanBefore, spanBefore * pitchScale);
+        }
+
         // ── 애플리케이션 내부 작업물 좌표계 확인 ─────────────────────────
         if (!context.Bag.TryGetValue(InternalWorkpieceFrame.BagKey, out var frameValue)
             || frameValue is not double[] { Length: 6 } frame)
@@ -653,6 +665,10 @@ public class InspectionRunStep : ISequenceStep
     /// (기울인 점도 툴이 면 법선이면 같다). 차이 = 초점 어긋남 추정(+ 면이 멀다). 레이저가 하나도 없으면 null.
     /// 형식: "기준 343.1mm (#1) · 평면 Δ -0.3~+2.1 · 경사 Δ -4.0~+1.0 | #1 θ0 Z33.8 +0.0, #2 θ10 Z33.4 +0.6, ..."
     /// </summary>
+    /// <summary>경유점 X(용접선 방향)만 <paramref name="scale"/> 배 — Y·Z·자세는 그대로(코로게이션 높이·각도 유지).</summary>
+    internal static List<InspectionWaypoint> ScaleWaypointsX(IReadOnlyList<InspectionWaypoint> waypoints, double scale)
+        => waypoints.Select(w => w with { X = w.X * scale }).ToList();
+
     internal static string? FormatWdLog(IReadOnlyList<InspectionWaypoint> waypoints, IReadOnlyDictionary<int, double?> wd)
     {
         var valid = wd.Where(kv => kv.Value is not null).OrderBy(kv => kv.Key).ToList();

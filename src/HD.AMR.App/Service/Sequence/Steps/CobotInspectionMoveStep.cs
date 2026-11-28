@@ -1431,6 +1431,17 @@ public class CobotInspectionMoveStep : ISequenceStep
             : null;
         var sameLine = map is { } mo && mo.LateralMm <= InternalWorkpieceFrame.MaxDroppedLateralMm;
         var (moved, lateralMm, normalMm, alongX) = InternalWorkpieceFrame.TranslateAlongX(frame, anchorStart, startBase, forceAlongX: sameLine);
+        // 묶음 실측 피치 배율이 있으면 이동량 = 도면 진행 × 배율 — 도면 피치로 옮기면 마루에서 job 마다 밀린다(BundleTeach.PitchScaleKey).
+        if (alongX && BundleTeach.PitchScaleOf(context) is { } pitchScale)
+        {
+            var acsAlong = InternalWorkpieceFrame.AlongXOf(frame, moved);
+            var scaledAlong = InternalWorkpieceFrame.ScaledAlongMm(acsAlong, sameLine ? map!.Value.AlongMm : null, pitchScale);
+            moved = InternalWorkpieceFrame.TranslateAlongXBy(frame, scaledAlong);
+            _logger.LogInformation(
+                "[Cobot 검사위치 이동] 묶음 실측 피치 적용: 프레임 X 이동 {Acs:+0.0;-0.0}mm(ACS) → {Scaled:+0.0;-0.0}mm " +
+                "({Src} × 배율 {Scale:0.0000}, 차이 {Diff:+0.0;-0.0}mm)",
+                acsAlong, scaledAlong, sameLine ? $"도면 진행 {map!.Value.AlongMm:0.0}mm" : "ACS 이동량", pitchScale, scaledAlong - acsAlong);
+        }
         context.Bag[InternalWorkpieceFrame.BagKey] = moved;
         if (alongX && sameLine && Math.Abs(lateralMm) > InternalWorkpieceFrame.MaxDroppedLateralMm)
             _logger.LogWarning(

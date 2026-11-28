@@ -53,6 +53,7 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
     private readonly Dictionary<string, (double[] Frame, double[]? Start, double[]? EndTcp)> _bundleFrames = new();
     private readonly Dictionary<string, double[]> _bundleSeamW = new();   // 묶음 공통 좌표계를 잡은 리더 용접선의 맵 좌표 [시작, 끝](m) — 팔로워가 같은 줄인지 판단
     private readonly HashSet<string> _dissolvedBundles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, double> _bundlePitchScale = new();   // 리더가 잰 실측 피치 배율(BundleTeach.PitchScaleKey) — 팔로워에 전달
 
     /// <summary>
     /// <b>정렬·작업물 좌표계 교시 스텝군(③~⑯)</b> — anchor 적중(같은 노드의 2번째 이후 task) 시 건너뛴다.
@@ -359,6 +360,7 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
             _bundleOrder.Clear();
             _bundleFrames.Clear();
             _bundleSeamW.Clear();
+            _bundlePitchScale.Clear();
             _dissolvedBundles.Clear();
             foreach (var a in assignments)
             {
@@ -641,6 +643,7 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
             double[]? cachedAnchorStartBase;
             double[]? cachedAnchorSeamW = null;   // cachedAnchorStartBase 와 짝인 용접선 맵 좌표 [시작, 끝](m)
             double[]? cachedAnchorEndTcp;
+            double? cachedPitchScale = null;   // 묶음 팔로워만 — 리더가 잰 실측 피치 배율
             var currentStrokeMm = _lift.TryGetStrokeMm(out _);
             lock (_sync)
             {
@@ -773,6 +776,8 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
                     cachedAnchorEndTcp = shared.EndTcp?.ToArray();
                     lock (_sync)
                         cachedAnchorSeamW = _bundleSeamW.TryGetValue(bundle.BundleId!, out var bsw) ? bsw.ToArray() : null;
+                    lock (_sync)
+                        cachedPitchScale = _bundlePitchScale.TryGetValue(bundle.BundleId!, out var bps) ? bps : null;
                     lock (_sync)
                         bundleEndWd = Sequence.Steps.BundleEndWdStep.Enabled
                                       && _bundleOrder.LastOrDefault(a => a.BundleId == bundle.BundleId)?.ActionId == action.ActionId;
@@ -908,6 +913,8 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
                 context.Bag[CobotInspectionMoveStep.AnchorSeamWBagKey] = cachedAnchorSeamW;
             if (cachedAnchorEndTcp is not null)
                 context.Bag[CobotInspectionMoveStep.PreviousEndTcpBagKey] = cachedAnchorEndTcp;
+            if (cachedPitchScale is { } pitchScaleForTask && cachedInternalFrame is not null)
+                context.Bag[BundleTeach.PitchScaleKey] = pitchScaleForTask;
             if (bundle?.Role == BundleRole.Leader)
                 BundleTeach.Activate(context, bundle);
             if (needPoint3)
@@ -1009,7 +1016,13 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
                                 {
                                     _bundleFrames[bid] = next;
                                     if (bundle.Role == BundleRole.Leader)
+                                    {
                                         _bundleSeamW[bid] = req.SeamStartW.Concat(req.SeamEndW).ToArray();
+                                        if (BundleTeach.PitchScaleOf(context) is { } pitchScale)
+                                            _bundlePitchScale[bid] = pitchScale;
+                                        else
+                                            _bundlePitchScale.Remove(bid);
+                                    }
                                 }
                             }
                         }
