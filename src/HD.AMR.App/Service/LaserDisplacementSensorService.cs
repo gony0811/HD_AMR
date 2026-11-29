@@ -176,6 +176,24 @@ public class LaserDisplacementSensorService : BackgroundService
     /// </summary>
     public PlanePose GetPlanePose() => ApplyTiltReference(GetRawPlanePose());
 
+    /// <summary>
+    /// WD(광축 거리) 측정용 평면 pose — <see cref="GetPlanePose"/> 와 같되, 한 채널만 튀면
+    /// (<see cref="LaserWdOutlierFilter"/>) 그 채널을 빼고 나머지 두 채널 평균 거리로 Z 를 계산한다.
+    /// 세 채널 모두 유효(Enabled)해야 하는 조건은 그대로다.
+    /// </summary>
+    /// <returns>Pose, 뺀 채널(0-based, 없으면 −1), 그 편차(mm), 원래 세 채널 거리.</returns>
+    public (PlanePose Pose, int ExcludedChannel, double DeviationMm, double[] Channels) GetWorkingDistancePose()
+    {
+        var r = GetReadings();
+        var raw = ComputeRawPlanePose(r);
+        if (!raw.Valid)
+            return (raw, -1, 0, Array.Empty<double>());
+        var channels = new[] { r[0].Value, r[1].Value, r[2].Value };
+        var (values, ch, dev) = LaserWdOutlierFilter.Apply(channels);
+        var pose = ch < 0 ? raw : ComputeRawPlanePose(values);
+        return (ApplyTiltReference(pose), ch, dev, channels);
+    }
+
     /// <summary>원시 pose 에 평행 기준(<see cref="TiltRef"/>) 바이어스를 뺀다 — <see cref="GetPlanePose"/> 와 같은 규약.</summary>
     public PlanePose ApplyTiltReference(PlanePose p)
     {

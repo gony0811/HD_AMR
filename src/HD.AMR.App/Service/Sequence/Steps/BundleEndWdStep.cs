@@ -182,20 +182,29 @@ public class BundleEndWdStep : ISequenceStep
     private async Task<double?> SampleStableZAsync(CancellationToken ct)
     {
         var window = new Queue<double>(StableWindow);
+        (int Ch, double Dev, double[] Raw)? lastExcluded = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         await Task.Delay(300, ct);
         while (sw.ElapsedMilliseconds < StabilizeTimeoutMs)
         {
             ct.ThrowIfCancellationRequested();
-            var p = _laser.GetPlanePose();
+            // 한 채널만 튀면 그 채널을 빼고 두 채널 평균 거리를 쓴다(LaserWdOutlierFilter) — ④⁺ WD 조정과 같은 규약.
+            var (p, badCh, dev, raw) = _laser.GetWorkingDistancePose();
             if (p.Valid)
             {
                 window.Enqueue(p.Z);
+                lastExcluded = badCh >= 0 ? (badCh, dev, raw) : lastExcluded;
                 if (window.Count > StableWindow) window.Dequeue();
                 if (window.Count == StableWindow && window.Max() - window.Min() < StableBandMm)
+                {
+                    if (lastExcluded is { } e)
+                        _logger.LogWarning(
+                            "[묶음 끝점 WD] CH{Ch} 단독 튐({Dev:+0.#;-0.#}mm, CH {A:0.##}/{B:0.##}/{C:0.##}mm)으로 제외하고 두 채널 평균 거리 사용",
+                            e.Ch + 1, e.Dev, e.Raw[0], e.Raw[1], e.Raw[2]);
                     return window.Average();
+                }
             }
-            else window.Clear();
+            else { window.Clear(); lastExcluded = null; }
             await Task.Delay(PollMs, ct);
         }
         return null;

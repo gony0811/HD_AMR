@@ -460,6 +460,22 @@ public class LaserWorkingDistanceStep : ISequenceStep
         => Math.Sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
 
     /// <summary>
+    /// 안정 윈도우에서 튄 채널을 뺀 샘플이 있었으면 로그 문구, 없으면 null.
+    /// 예: "CH2 단독 튐(+12.3mm, CH 301.2/313.5/301.4mm)으로 제외 — 3샘플 중 3개, CH1·CH3 평균 거리 사용".
+    /// </summary>
+    internal static string? DescribeExcluded(IEnumerable<(int Ch, double Dev, double[] Raw)> window)
+    {
+        var all = window.ToList();
+        var hits = all.Where(e => e.Ch >= 0).ToList();
+        if (hits.Count == 0) return null;
+        var last = hits[^1];
+        var others = string.Join("·", Enumerable.Range(0, 3).Where(i => i != last.Ch).Select(i => $"CH{i + 1}"));
+        var raw = last.Raw.Length >= 3 ? $", CH {last.Raw[0]:0.##}/{last.Raw[1]:0.##}/{last.Raw[2]:0.##}mm" : "";
+        var chs = string.Join(",", hits.Select(e => e.Ch + 1).Distinct().Select(c => $"CH{c}"));
+        return $"{chs} 단독 튐({last.Dev:+0.#;-0.#}mm{raw})으로 제외 — {all.Count}샘플 중 {hits.Count}개, {others} 평균 거리 사용";
+    }
+
+    /// <summary>
     /// 레이저 3점 평면 pose 의 Z 가 <b>안정될 때까지</b> 폴링해 안정 윈도우 평균(mm)을 반환한다.
     /// 최근 <see cref="StableWindow"/>개 연속 유효 샘플의 폭이 <see cref="StableBandMm"/> 미만이면 안정.
     /// 무효 샘플이 나오면 윈도우를 리셋하고 계속 폴링, <see cref="StabilizeTimeoutMs"/> 초과 시 null.
@@ -468,6 +484,7 @@ public class LaserWorkingDistanceStep : ISequenceStep
     private async Task<(double? Z, string? Note)> SampleStableZAsync(CancellationToken ct)
     {
         var window = new Queue<double>(StableWindow);
+        var excluded = new Queue<(int Ch, double Dev, double[] Raw)>(StableWindow);
         string? lastNote = null;
         double? lastZ = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -477,13 +494,15 @@ public class LaserWorkingDistanceStep : ISequenceStep
         {
             ct.ThrowIfCancellationRequested();
 
-            var p = _laser.GetPlanePose();
+            // 한 채널만 튀면 그 채널을 빼고 두 채널 평균 거리를 쓴다(LaserWdOutlierFilter).
+            var (p, badCh, dev, raw) = _laser.GetWorkingDistancePose();
             samples++;
             if (p.Valid)
             {
                 lastZ = p.Z;
                 window.Enqueue(p.Z);
-                if (window.Count > StableWindow) window.Dequeue();
+                excluded.Enqueue((badCh, dev, raw));
+                if (window.Count > StableWindow) { window.Dequeue(); excluded.Dequeue(); }
 
                 if (window.Count == StableWindow && window.Max() - window.Min() < StableBandMm)
                 {
@@ -491,6 +510,9 @@ public class LaserWorkingDistanceStep : ISequenceStep
                     _logger.LogInformation(
                         "[레이저 WD 거리 조정] 측정 안정화 완료: z={Z:0.##}mm (폭 {Band:0.###}mm, {Elapsed}ms, 샘플 {N}개)",
                         z, window.Max() - window.Min(), sw.ElapsedMilliseconds, samples);
+                    var note = DescribeExcluded(excluded);
+                    if (note is not null)
+                        _logger.LogWarning("[레이저 WD 거리 조정] {Note}", note);
                     return (z, null);
                 }
             }
@@ -498,6 +520,7 @@ public class LaserWorkingDistanceStep : ISequenceStep
             {
                 lastNote = p.Note;
                 window.Clear();   // 무효 구간을 사이에 둔 샘플끼리 안정 판정하지 않는다.
+                excluded.Clear();
             }
 
             await Task.Delay(PollMs, ct);
