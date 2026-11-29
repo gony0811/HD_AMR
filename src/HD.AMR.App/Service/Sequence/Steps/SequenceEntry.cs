@@ -384,7 +384,7 @@ internal static class SequenceEntry
         var baseKey = BaseKeyOf(mode);
         if (IsAt(cur, ctx, baseKey))
         {
-            ApproachPathMemory.Clear();
+            ApproachPathMemory.Clear(); ReturnWallMemory.Clear();
             return done;
         }
 
@@ -404,6 +404,15 @@ internal static class SequenceEntry
             // 멀리 내려간 자세(챔퍼 아래쪽 끝 등)에서 팔이 면 쪽으로 휘둘린다(실기 2026-11-02 13:57 L4-R03C09 #3 복귀 EMO).
             var planarRec = ApproachPathMemory.Last;
             var beforeRetract = await cobot.Rpc.GetTcpPoseInBaseAsync(ctx.Tool, ct);
+            // 앞 복귀가 실패로 멈췄으면 그때 본 벽면을 그대로 쓴다 — 지금 TCP 에 다시 잡으면 물러난 만큼 벽이 다가온다.
+            var remembered = ReturnWallMemory.Last;
+            if (remembered is { } rw && !WallMemoryFits(beforeRetract, rw.Point, rw.Out))
+            {
+                logger.LogInformation("기준 자세 복귀: 기억한 벽면이 현재 자세와 무관(면 거리 {H:0}mm) — 폐기",
+                    SignedDistance(beforeRetract, rw.Point, rw.Out));
+                ReturnWallMemory.Clear();
+                remembered = null;
+            }
             string? retraced;
             // 홈 모드면 역주행 뒤 작업 준비 위치(미티칭이면 홈)로 관절 이동한다 — 그 경로까지 미리 본다.
             var retraceNext = mode == PoseMode.Home ? (TaughtJoints(ctx, "ready") is not null ? "ready" : "home") : null;
@@ -420,20 +429,49 @@ internal static class SequenceEntry
             {
                 done.Add(retraced);
                 cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
-                if (planarRec is not null) wall = (planarRec.ApproachPoint, planarRec.WallOut);
+                if (planarRec is not null) wall = (planarRec.ApproachPoint, VerticalizeWallOut(planarRec.WallOut));
+            }
+            else if (remembered is { } rm
+                     && SignedDistance(beforeRetract, rm.Point, rm.Out) is var hm
+                     && hm >= (retract?.DistanceMm ?? RetractDistanceMm) - RememberedRetractTolMm)
+            {
+                // 앞 복귀에서 이미 물러났다 — 또 물러나면 재시도마다 팔이 뻗어 나간다(리치 한계). 기억한 벽면으로 경로만 본다.
+                // Teaching 의 카메라 거리 생략 판정보다 먼저 본다 — 생략하면 벽면 없이 바로 관절 이동해 면 쪽 휨을 보지 않는다.
+                logger.LogInformation("기준 자세 복귀: 이미 기억한 벽면에서 {H:0}mm — 재후퇴 생략, 그 벽면 기준으로 경로 탐색", hm);
+                wall = rm;
             }
             else if (retract?.SkipReason is { } gate && await gate(ct) is { } skip)
             {
                 // 벽에서 충분히 떨어져 있다(Teaching 홈 이동) — 후퇴 없이 경유점으로 관절 이동한다.
                 logger.LogInformation("기준 자세 복귀: 벽면 후퇴 생략 — {Reason}", skip);
             }
-            else if (await RetractFromWallAsync(cobot, ctx, logger, ct, retract?.DistanceMm))
+            else
             {
-                done.Add("벽면 후퇴");
-                cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
-                if (ctx.OpticalAxis is { } axis && Unit(PlanRetract(beforeRetract, opticalAxis: axis).OffsetBase) is { } outDir)
-                    wall = (beforeRetract.Take(3).ToArray(), outDir);
+                bool retracted;
+                try { retracted = await RetractFromWallAsync(cobot, ctx, logger, ct, retract?.DistanceMm); }
+                catch (RetractPathBlockedException ex)
+                    when (ctx.OpticalAxis is { } ax0 && Unit(PlanRetract(beforeRetract, opticalAxis: ax0).OffsetBase) is not null)
+                {
+                    // 직선 후퇴가 검증에서 막힘(팔은 그대로) — 이미 물러나 차체 쪽으로 접힌 자세(실기 2026-11-29 13:37 TCP x≈−509mm,
+                    // 후퇴 끝 관절 129° 튐)일 수 있다. 벽이 지금 TCP 바로 앞에 있다고 보고(가장 보수적) 경로 탐색으로 넘어간다 —
+                    // 탐색은 움직이기 전에 경로 전체를 검증하고, 못 찾으면 움직이지 않고 정지한다.
+                    logger.LogWarning("기준 자세 복귀: 벽면 후퇴 불가 — 벽을 현재 TCP 에 두고 경로 탐색: {Msg}", ex.Message);
+                    retracted = false;
+                    if (remembered is null)
+                        wall = (beforeRetract.Take(3).ToArray(),
+                            VerticalizeWallOut(Unit(PlanRetract(beforeRetract, opticalAxis: ctx.OpticalAxis!.Value).OffsetBase)!));
+                    else wall = remembered;
+                }
+                if (retracted)
+                {
+                    done.Add("벽면 후퇴");
+                    cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
+                    if (remembered is { } rm2) wall = rm2;
+                    else if (ctx.OpticalAxis is { } axis && Unit(PlanRetract(beforeRetract, opticalAxis: axis).OffsetBase) is { } outDir)
+                        wall = (beforeRetract.Take(3).ToArray(), VerticalizeWallOut(outDir));
+                }
             }
+            if (wall is { } wr) ReturnWallMemory.Record(wr.Point, wr.Out);
         }
 
         // 다음 관절 이동 목표 — 홈 2 모드는 상부 면 검사 준비(있으면) → 기준 자세, 홈 모드는 작업 준비 → 홈.
@@ -454,7 +492,7 @@ internal static class SequenceEntry
                 var viaReady = await ReturnViaInspectReadyAsync(cobot, ctx, logger, w.Point, w.Out, ex.Message, ct);
                 if (viaReady is null) throw;
                 done.AddRange(viaReady);
-                ApproachPathMemory.Clear();
+                ApproachPathMemory.Clear(); ReturnWallMemory.Clear();
                 logger.LogInformation("기준 자세 복귀(대체 경로): {Route}", string.Join(" → ", done));
                 return done;
             }
@@ -474,14 +512,14 @@ internal static class SequenceEntry
             }
             await MoveJToTaughtAsync(cobot, ctx, baseKey, BaseNameOf(mode), ct);
             done.Add($"{BaseNameOf(mode)} 복귀");
-            ApproachPathMemory.Clear();
+            ApproachPathMemory.Clear(); ReturnWallMemory.Clear();
             logger.LogInformation("기준 자세 복귀({Base} 모드): {Route}", BaseNameOf(mode), string.Join(" → ", done));
             return done;
         }
 
         if (await ReturnViaReadyAsync(cobot, ctx, logger, ct)) done.Add("작업 준비 위치 경유");
         if (await EnsureCobotAtHomeAsync(cobot, ctx, ct)) done.Add("홈 복귀");
-        ApproachPathMemory.Clear();
+        ApproachPathMemory.Clear(); ReturnWallMemory.Clear();
         return done;
     }
 
@@ -1187,7 +1225,7 @@ internal static class SequenceEntry
         if (pathBlocker is not null)
         {
             logger.LogWarning("벽면 후퇴 중단(경로 검증): 현재=[{Pose}] → 끝점=[{End}] — {Msg}", poseText, endText, pathBlocker);
-            throw new InvalidOperationException(
+            throw new RetractPathBlockedException(
                 $"벽면 후퇴 경로 {pathBlocker} — 움직이지 않고 정지합니다. 펜던트/조그로 손목 여유를 확보하며 벽에서 떼어 낸 뒤 재시도하세요.");
         }
 
@@ -1262,6 +1300,171 @@ internal static class SequenceEntry
             if (RetractSelfBlocker(curJoints, j) is { } self)
                 return $"[{at}] {self} — 여기는 벽 앞이 아니라 차체 쪽일 수 있습니다";
             seed = j;
+        }
+        return null;
+    }
+
+    // ── 복귀 벽면 평면 ─────────────────────────────────────────────────
+
+    /// <summary>면 법선의 연직 성분이 이 값(sin 15°) 미만이면 수직벽으로 보고 법선을 수평으로 맞춘다.</summary>
+    internal const double VerticalWallMaxTiltSin = 0.2588;
+
+    /// <summary>기억한 벽면이 유효한 현재 TCP 면 거리 범위 [mm] — 이보다 벽 뒤거나 멀면 다른 면(기록 오래됨)으로 본다.</summary>
+    internal const double WallMemoryMinMm = -150.0, WallMemoryMaxMm = 2000.0;
+
+    /// <summary>기억한 벽면에서 이미 (후퇴 거리 − 이 값) 이상 떨어져 있으면 다시 후퇴하지 않는다 [mm].</summary>
+    internal const double RememberedRetractTolMm = 20.0;
+
+    /// <summary>
+    /// 수직벽 법선 보정 — 광축·진입 기록에서 얻은 법선은 툴이 위·아래를 올려다보면(높은 용접선) 몇 도 기울어진다.
+    /// 무한 평면으로 보는 면 여유 판정에서 기울어진 평면은 높이 차가 큰 복귀(TCP z≈1.3m → 작업 준비 z≈−0.4m) 동안
+    /// 팔 아래쪽을 가로지른다. 거의 수평인 법선(|z| &lt; <see cref="VerticalWallMaxTiltSin"/>)은 연직 성분을 지운다.
+    /// 챔퍼·천장처럼 기운 면은 그대로 둔다.
+    /// </summary>
+    internal static double[] VerticalizeWallOut(double[] wallOut)
+    {
+        if (Math.Abs(wallOut[2]) >= VerticalWallMaxTiltSin) return wallOut.Take(3).ToArray();
+        var h = Math.Sqrt(wallOut[0] * wallOut[0] + wallOut[1] * wallOut[1]);
+        return h < 1e-6 ? wallOut.Take(3).ToArray() : new[] { wallOut[0] / h, wallOut[1] / h, 0.0 };
+    }
+
+    /// <summary>점 <paramref name="p"/> 의 면(점 <paramref name="wallPoint"/>, 코봇 쪽 법선 <paramref name="wallOut"/>) 부호 거리 [mm].</summary>
+    internal static double SignedDistance(double[] p, double[] wallPoint, double[] wallOut)
+        => (p[0] - wallPoint[0]) * wallOut[0] + (p[1] - wallPoint[1]) * wallOut[1] + (p[2] - wallPoint[2]) * wallOut[2];
+
+    /// <summary>기억한 벽면이 지금 TCP 와 같은 면 앞인지.</summary>
+    internal static bool WallMemoryFits(double[] tcp, double[] wallPoint, double[] wallOut)
+        => SignedDistance(tcp, wallPoint, wallOut) is var h && h >= WallMemoryMinMm && h <= WallMemoryMaxMm;
+
+    // ── 벽 나란히 하강 경유 ───────────────────────────────────────────
+
+    /// <summary>다음 경유점보다 이만큼 넘게 높으면 단일 후보보다 하강 경유를 먼저 본다 [mm].</summary>
+    internal const double DescentChainMinDropMm = 600.0;
+
+    /// <summary>하강 경유 ① 수평으로 더 물러날 거리 후보 [mm].</summary>
+    internal static readonly double[] DescentBackMm = { 0, 150, 300 };
+
+    /// <summary>하강 경유 ② 내려가면서 다음 경유점 XY 쪽으로 다가가는 비율 후보 — 0 = 벽과 나란히 수직 하강.</summary>
+    internal static readonly double[] DescentTowardTarget = { 0.0, 0.5 };
+
+    /// <summary>하강 경유 ① 높이를 유지한 채 다음 경유점 XY 쪽으로 먼저 나가는 비율 후보.</summary>
+    internal static readonly double[] DescentPreMove = { 0.5, 1.0 };
+
+    /// <summary>하강 경유 ② 가 다음 경유점 쪽으로 다가갈 때 지킬 최소 면 거리 [mm](TCP, 기억한 벽면 기준).</summary>
+    internal const double DescentMinWallMm = 300.0;
+
+    /// <summary>하강 경유 직선 이동 동안 J4 가 구간 출발 관절에서 벗어날 수 있는 최대 각 [도].</summary>
+    internal const double DescentMaxWristTravelDeg = 45.0;
+
+    /// <summary>② 에서 자세를 경유점에 맞출 때 J4 가 경유점 J4 까지의 차이보다 더 돌 수 있는 여유 [도].</summary>
+    internal const double DescentAlignWristSlackDeg = 20.0;
+
+    /// <summary>
+    /// 벽 나란히 하강 경유 후보 — 높은 벽 앞(수직벽 1.5m 이내, TCP 높이 ≈3m)에서 다음 경유점까지 관절 이동 한 번으로
+    /// 내려오면 J2·J3 가 펴지며 팔꿈치·툴이 벽 쪽으로 휜다. 대신 직선 이동 두 번으로 높이를 먼저 맞춘다.
+    /// <para>① <see cref="AEnd"/>: 수평으로 <see cref="BackMm"/> 더 물러나며 자세를 다음 경유점 쪽으로 <see cref="Blend"/> 돌린다.</para>
+    /// <para>② <see cref="BEnd"/>: 그 자세 그대로 다음 경유점 높이까지 내려간다 — XY 는 벽과 나란히(0) 또는 다음 경유점 쪽으로
+    /// <see cref="TowardTarget"/> 만큼. 벽 쪽으로는 <see cref="DescentMinWallMm"/>·경유점 면 거리 중 큰 값까지만 다가간다.</para>
+    /// 그 뒤 다음 경유점으로 짧게 관절 이동한다.
+    /// </summary>
+    /// <param name="PreMove">① 에서 높이를 유지한 채 다음 경유점 XY 쪽으로 먼저 나가는 비율(0 = 나가지 않음, 대신 <paramref name="BackMm"/>
+    /// 만큼 물러남). 반복 후퇴로 팔이 차체 위로 접혀 들어온 자세(실기 2026-11-29 13:37 TCP x≈−509mm)는 그 자리에서 내려가면 툴이
+    /// 차체에 닿는다 — 높은 곳에서 경유점 앞으로 먼저 나간 뒤 내려간다.</param>
+    /// <param name="AlignOnDescent">② 동안 자세를 다음 경유점 자세로 마저 돌린다 — 툴을 수평으로 든 채 1m 넘게 내려오면 J2·J3 가
+    /// 펴지는 만큼 J4 가 반대로 돌아(모델상 ≈50°) 손목 한도에 걸린다. 내려오며 경유점 자세로 맞추면 J4 가 경유점 쪽으로만 돈다.</param>
+    internal sealed record DescentChainCandidate(double BackMm, double Blend, double TowardTarget, double[] AEnd, double[] BEnd,
+        bool AlignOnDescent = false, double PreMove = 0)
+    {
+        public string Label(string targetName) =>
+            "하강 경유(" + (PreMove > 0 ? $"먼저 {targetName} 쪽 {PreMove * 100:0}%" : $"뒤 {BackMm:0}mm") + "·" +
+            (Blend > 0 ? $"자세 {Blend * 100:0}% {targetName} 쪽" : "자세 유지") +
+            (TowardTarget > 0 ? $"·내려가며 {targetName} 쪽 {TowardTarget * 100:0}%" : "·수직 하강") +
+            (AlignOnDescent ? "·내려가며 자세 맞춤" : "") + ")";
+    }
+
+    /// <summary>하강 경유 후보 — ① 물러나기(덜 물러나는 순) → ① 경유점 앞으로 먼저 나가기 순, 그 안에서 <see cref="ClearOrientationBlends"/> 순.
+    /// 벽 쪽으로는 (경유점 면 거리, <see cref="DescentMinWallMm"/>) 중 큰 값까지만 다가가고, 이미 그보다 가까우면 더 붙지 않는다.</summary>
+    internal static List<DescentChainCandidate> DescentChainCandidates(double[] pose, double[] wallPoint, double[] wallOut,
+        double[] targetPos, double[]? targetPose)
+    {
+        var targetH = SignedDistance(targetPos, wallPoint, wallOut);
+        bool KeepsWall(double[] from, double x, double y, double z)
+            => SignedDistance(new[] { x, y, z }, wallPoint, wallOut) >= Math.Min(SignedDistance(from, wallPoint, wallOut), Math.Max(targetH, DescentMinWallMm)) - 1.0;
+
+        var h = Math.Sqrt(wallOut[0] * wallOut[0] + wallOut[1] * wallOut[1]);
+        var legs = new List<(double Back, double Pre)>();
+        foreach (var b in h > 0.2 ? DescentBackMm : new[] { 0.0 }) legs.Add((b, 0));
+        foreach (var g in DescentPreMove) legs.Add((0, g));
+        var blends = targetPose is null ? new[] { 0.0 } : ClearOrientationBlends;
+        var list = new List<DescentChainCandidate>();
+        foreach (var (b, g) in legs)
+        {
+            var ax = pose[0] + (h > 0.2 ? wallOut[0] / h * b : 0) + g * (targetPos[0] - pose[0]);
+            var ay = pose[1] + (h > 0.2 ? wallOut[1] / h * b : 0) + g * (targetPos[1] - pose[1]);
+            if (g > 0 && !KeepsWall(pose, ax, ay, pose[2])) continue;
+            foreach (var blend in blends)
+            {
+                var rot = blend > 0 ? BlendOrientation(pose, targetPose!, blend) : new[] { pose[3], pose[4], pose[5] };
+                var a = new[] { ax, ay, pose[2], rot[0], rot[1], rot[2] };
+                foreach (var f in g >= 1.0 ? new[] { 0.0 } : DescentTowardTarget)
+                {
+                    var bx = a[0] + f * (targetPos[0] - a[0]);
+                    var by = a[1] + f * (targetPos[1] - a[1]);
+                    if (f > 0 && !KeepsWall(a, bx, by, targetPos[2])) continue;
+                    if (targetPose is not null)
+                        list.Add(new DescentChainCandidate(b, blend, f, a,
+                            new[] { bx, by, targetPos[2], targetPose[3], targetPose[4], targetPose[5] }, AlignOnDescent: true, PreMove: g));
+                    list.Add(new DescentChainCandidate(b, blend, f, a, new[] { bx, by, targetPos[2], rot[0], rot[1], rot[2] }, PreMove: g));
+                }
+            }
+        }
+        return list;
+    }
+
+    /// <summary>하강 경유 탐색 결과 — 통과한 후보와 ①·② 끝 관절. ① 이동이 거의 없으면 <see cref="MoveA"/> false.</summary>
+    internal sealed record DescentChainPlan(DescentChainCandidate Candidate, double[] JointsA, double[] JointsB, bool MoveA);
+
+    /// <summary>
+    /// <see cref="DescentChainCandidates"/> 를 차례로 보아 ①·② 직선 이동(<see cref="ClearMovePathCoreAsync"/>)과 그 뒤 다음 경유점
+    /// 관절 이동(<see cref="CobotInspectionMoveStep.JointPathBlocker"/> — 면 여유 + 차체 간섭)이 모두 통과하는 첫 후보.
+    /// 역기구학은 <paramref name="ik"/>(실기: 컨트롤러, 시험: 오프라인 모델)로 푼다. 없으면 null, 거부 사유는 <paramref name="rejects"/>.
+    /// </summary>
+    internal static async Task<DescentChainPlan?> FindDescentChainAsync(
+        Func<double[], double[], Task<double[]>> ik, double[] pose, double[] curJ, double[] wallPoint, double[] wallOut,
+        double[] targetJoints, double[] targetPos, double[]? targetPose, string targetName,
+        Func<double[], (double ClearanceMm, string Part)> wall, Func<double[], string?> self, List<string> rejects)
+    {
+        var legA = new Dictionary<(double, double, double), (double[]? J, string? Why, bool Moved)>();
+        foreach (var c in DescentChainCandidates(pose, wallPoint, wallOut, targetPos, targetPose))
+        {
+            var label = c.Label(targetName);
+            if (!legA.TryGetValue((c.BackMm, c.PreMove, c.Blend), out var a))
+            {
+                var moved = Math.Sqrt(Enumerable.Range(0, 3).Sum(i => (c.AEnd[i] - pose[i]) * (c.AEnd[i] - pose[i]))) > 0.5
+                            || RotationAngleDeg(pose, c.AEnd) > 0.5;
+                if (!moved) a = (curJ, null, false);
+                else
+                {
+                    var (ja, whyA, _) = await ClearMovePathCoreAsync(ik, pose, c.AEnd, curJ, wall, DescentMaxWristTravelDeg);
+                    a = (ja, whyA, true);
+                }
+                legA[(c.BackMm, c.PreMove, c.Blend)] = a;
+            }
+            if (a.J is null) { rejects.Add($"{label}: ① {a.Why}"); continue; }
+
+            // 내려오며 자세를 맞추면 J4 는 경유점 J4 쪽으로 돈다 — 그 차이만큼은 허용한다(반대로 돌면 여전히 한도에 걸린다).
+            var wristLimit = c.AlignOnDescent
+                ? Math.Max(DescentMaxWristTravelDeg, Math.Abs(UnwrapNear(targetJoints, a.J)[3] - a.J[3]) + DescentAlignWristSlackDeg)
+                : DescentMaxWristTravelDeg;
+            var (jb, whyB, _) = await ClearMovePathCoreAsync(ik, c.AEnd, c.BEnd, a.J, wall, wristLimit);
+            if (jb is null) { rejects.Add($"{label}: ② 하강 {whyB}"); continue; }
+
+            if (CobotInspectionMoveStep.JointPathBlocker(jb, UnwrapNear(targetJoints, jb), self, wall) is { } why)
+            {
+                rejects.Add($"{label}: {why}");
+                continue;
+            }
+            return new DescentChainPlan(c, a.J, jb, a.Moved);
         }
         return null;
     }
@@ -1344,8 +1547,15 @@ internal static class SequenceEntry
     /// 면 여유(출발 여유·<see cref="CobotInspectionMoveStep.EntryPathMarginMm"/> 중 작은 값 아래로 내려가지 않을 것 — 자세를 돌리면
     /// 툴이 면 쪽으로 쓸 수 있다), J4 회전(<see cref="ClearMaxWristTravelDeg"/>). 통과하면 끝 관절, 아니면 사유.
     /// </summary>
-    private static async Task<(double[]? EndJoints, string? Why, double Wrist)> ClearMovePathAsync(CobotService cobot, SequenceContext ctx,
+    private static Task<(double[]? EndJoints, string? Why, double Wrist)> ClearMovePathAsync(CobotService cobot, SequenceContext ctx,
         double[] pose, double[] end, double[] curJ, Func<double[], (double ClearanceMm, string Part)> wall, CancellationToken ct)
+        => ClearMovePathCoreAsync((p, seed) => cobot.Rpc.GetInverseKinNearestAsync(p, seed, ctx.Tool, 0, ct),
+            pose, end, curJ, wall, ClearMaxWristTravelDeg);
+
+    /// <summary><see cref="ClearMovePathAsync"/> 본체 — 역기구학 <paramref name="ik"/>(pose, seed → 관절)와 손목 회전 한도를 받는다.</summary>
+    internal static async Task<(double[]? EndJoints, string? Why, double Wrist)> ClearMovePathCoreAsync(
+        Func<double[], double[], Task<double[]>> ik,
+        double[] pose, double[] end, double[] curJ, Func<double[], (double ClearanceMm, string Part)> wall, double maxWristDeg)
     {
         var len = Math.Sqrt(Enumerable.Range(0, 3).Sum(i => (end[i] - pose[i]) * (end[i] - pose[i])));
         var rot = RotationAngleDeg(pose, end);
@@ -1360,7 +1570,7 @@ internal static class SequenceEntry
             var r = BlendOrientation(pose, end, t);
             var pt = new[] { pose[0] + (end[0] - pose[0]) * t, pose[1] + (end[1] - pose[1]) * t, pose[2] + (end[2] - pose[2]) * t, r[0], r[1], r[2] };
             double[] j;
-            try { j = await cobot.Rpc.GetInverseKinNearestAsync(pt, seed, ctx.Tool, 0, ct); }
+            try { j = await ik(pt, seed); }
             catch (Exception ex) when (ex is not OperationCanceledException) { return (null, $"{100 * t:0}% 지점 도달 불가({ex.Message})", wrist); }
             if (CobotInspectionMoveStep.PathStepBlocker(seed, j, curJ) is { } why) return (null, $"{100 * t:0}% 지점 {why}", wrist);
             if (RetractSelfBlocker(curJ, j) is { } self) return (null, $"{100 * t:0}% 지점 {self}", wrist);
@@ -1368,8 +1578,8 @@ internal static class SequenceEntry
                 return (null, $"{100 * t:0}% 지점 면 여유 {w.ClearanceMm:0}mm < {floor + 1:0}mm ({w.Part})", wrist);
             j4 += UnwrapNear(j, seed)[3] - seed[3];   // ±360° 표현 차이를 빼고 누적
             wrist = Math.Max(wrist, Math.Abs(j4 - curJ[3]));
-            if (wrist > ClearMaxWristTravelDeg)
-                return (null, $"{100 * t:0}% 지점 손목 J4 {curJ[3]:0.0}°→{j4:0.0}° 회전 > {ClearMaxWristTravelDeg:0}°", wrist);
+            if (wrist > maxWristDeg)
+                return (null, $"{100 * t:0}% 지점 손목 J4 {curJ[3]:0.0}°→{j4:0.0}° 회전 > {maxWristDeg:0}°", wrist);
             seed = j;
         }
         return (seed, null, wrist);
@@ -1447,48 +1657,106 @@ internal static class SequenceEntry
         logger.LogWarning("기준 자세 복귀: {Target} 관절 이동이 면 쪽으로 휨({Why}) — 곧게 물러나기·높이 맞추기 후보 탐색 (현재 TCP [{Pose}], 목표 높이 {Z:0}mm)",
             targetName, direct, Fmt(pose.Take(3).ToArray()), targetZ);
 
-        var candidates = ClearMoveCandidates(pose, wallOut, targetZ);
         var targetPose = tp.X is double tx && tp.Y is double ty && tp.Rx is double trx && tp.Ry is double tryy && tp.Rz is double trz
             ? new[] { tx, ty, targetZ, trx, tryy, trz } : null;
-        // 경유점 자세를 모르면(좌표 미저장) 종전처럼 자세 유지만 본다.
-        var blends = targetPose is null ? new[] { 0.0 } : ClearOrientationBlends;
         var rejects = new List<string>();
         var tried = 0;
-        foreach (var blend in blends)
-        foreach (var off in candidates)
+
+        // 높은 벽 앞(다음 경유점보다 DescentChainMinDropMm 넘게 높음)이면 벽 나란히 하강을 먼저 본다 — 단일 후보는
+        // 마지막 관절 이동이 여전히 길어 모두 걸리고(실기 2026-11-29 13:18 SM z≈1280 → 작업 준비 z −375: 116개 불가) 시간만 든다.
+        var drop = pose[2] - targetZ;
+        if (drop >= DescentChainMinDropMm)
         {
-            tried++;
-            var back = Math.Sqrt(off[0] * off[0] + off[1] * off[1]);
-            var label = $"뒤 {back:0}mm·{(off[2] < 0 ? "아래" : "위")} {Math.Abs(off[2]):0}mm" +
-                        (blend > 0 ? $"·자세 {blend * 100:0}% {targetName} 쪽" : "·자세 유지");
-            var rot = blend > 0 ? BlendOrientation(pose, targetPose!, blend) : new[] { pose[3], pose[4], pose[5] };
-            var end = new[] { pose[0] + off[0], pose[1] + off[1], pose[2] + off[2], rot[0], rot[1], rot[2] };
-
-            var (jEnd, pathWhy, wrist) = await ClearMovePathAsync(cobot, ctx, pose, end, curJ, Wall, ct);
-            if (jEnd is null) { rejects.Add($"{label}: {pathWhy}"); continue; }
-
-            if (CobotInspectionMoveStep.JointPathBlocker(jEnd, UnwrapNear(targetRaw, jEnd), Self, Wall) is { } why)
-            {
-                rejects.Add($"{label}: {why}");
-                continue;
-            }
-
-            logger.LogInformation("기준 자세 복귀: 면 여유 확보 이동 {Label} → [{End}] 관절 [{From}] → [{To}] (J4 최대 {Wrist:0}°, 거부 {Count}건)",
-                label, string.Join(", ", end.Select(v => v.ToString("0.#"))),
-                string.Join(", ", curJ.Select(v => v.ToString("0.0"))), string.Join(", ", jEnd.Select(v => v.ToString("0.0"))),
-                wrist, rejects.Count);
-            var rc = await cobot.Rpc.MoveLAsync(end, jointPos: jEnd, tool: ctx.Tool, user: 0, vel: ctx.Velocity, ct: ct);
-            if (rc != 0)
-                throw new InvalidOperationException(
-                    $"면 여유 확보 이동({label}) 실패 rc={rc}{FairinoErrorCodes.Suffix(rc)} — 움직이지 않고 정지합니다. 펜던트/조그로 벽에서 떼어 낸 뒤 재시도하세요.");
-            return $"면 여유 확보({label})";
+            if (await TryDescentAsync() is { } d) return d;
+            if (await TrySingleAsync() is { } s) return s;
+        }
+        else
+        {
+            if (await TrySingleAsync() is { } s) return s;
+            if (await TryDescentAsync() is { } d) return d;
         }
 
-        logger.LogWarning("기준 자세 복귀: 면 여유 확보 후보 {Count}개 모두 불가 — {Rejects}", tried, string.Join(" / ", rejects.Take(4)));
+        logger.LogWarning("기준 자세 복귀: 면 여유 확보 후보 {Count}개 모두 불가 — 현재 관절 [{J}] TCP [{Pose}] 면 [{WP}]/[{WO}] — {Rejects}",
+            tried, string.Join(", ", curJ.Select(v => v.ToString("0.0"))), string.Join(", ", pose.Select(v => v.ToString("0.#"))),
+            Fmt(wallPoint), string.Join(", ", wallOut.Select(v => v.ToString("0.###"))), string.Join(" / ", rejects.Take(6)));
         throw new ClearPathNotFoundException(
-            $"{targetName} 로 가는 관절 이동이 면 쪽으로 휩니다({direct}). 곧게 물러나기·높이 맞추기 후보 {tried}개 모두 불가 " +
+            $"{targetName} 로 가는 관절 이동이 면 쪽으로 휩니다({direct}). 곧게 물러나기·높이 맞추기·하강 경유 후보 {tried}개 모두 불가 " +
             $"({string.Join(" / ", rejects.Take(3))}) — 움직이지 않고 정지합니다. 펜던트/조그로 벽에서 떼어 낸 뒤 재시도하세요.");
+
+        // 직선 이동 1번(물러나기·높이 맞추기) + 관절 이동 1번.
+        async Task<string?> TrySingleAsync()
+        {
+            var candidates = ClearMoveCandidates(pose, wallOut, targetZ);
+            // 경유점 자세를 모르면(좌표 미저장) 종전처럼 자세 유지만 본다.
+            var blends = targetPose is null ? new[] { 0.0 } : ClearOrientationBlends;
+            foreach (var blend in blends)
+            foreach (var off in candidates)
+            {
+                tried++;
+                var back = Math.Sqrt(off[0] * off[0] + off[1] * off[1]);
+                var label = $"뒤 {back:0}mm·{(off[2] < 0 ? "아래" : "위")} {Math.Abs(off[2]):0}mm" +
+                            (blend > 0 ? $"·자세 {blend * 100:0}% {targetName} 쪽" : "·자세 유지");
+                var rot = blend > 0 ? BlendOrientation(pose, targetPose!, blend) : new[] { pose[3], pose[4], pose[5] };
+                var end = new[] { pose[0] + off[0], pose[1] + off[1], pose[2] + off[2], rot[0], rot[1], rot[2] };
+
+                var (jEnd, pathWhy, wrist) = await ClearMovePathAsync(cobot, ctx, pose, end, curJ, Wall, ct);
+                if (jEnd is null) { rejects.Add($"{label}: {pathWhy}"); continue; }
+
+                if (CobotInspectionMoveStep.JointPathBlocker(jEnd, UnwrapNear(targetRaw, jEnd), Self, Wall) is { } why)
+                {
+                    rejects.Add($"{label}: {why}");
+                    continue;
+                }
+
+                logger.LogInformation("기준 자세 복귀: 면 여유 확보 이동 {Label} → [{End}] 관절 [{From}] → [{To}] (J4 최대 {Wrist:0}°, 거부 {Count}건)",
+                    label, string.Join(", ", end.Select(v => v.ToString("0.#"))),
+                    string.Join(", ", curJ.Select(v => v.ToString("0.0"))), string.Join(", ", jEnd.Select(v => v.ToString("0.0"))),
+                    wrist, rejects.Count);
+                var rc = await cobot.Rpc.MoveLAsync(end, jointPos: jEnd, tool: ctx.Tool, user: 0, vel: ctx.Velocity, ct: ct);
+                if (rc != 0)
+                    throw new InvalidOperationException(
+                        $"면 여유 확보 이동({label}) 실패 rc={rc}{FairinoErrorCodes.Suffix(rc)} — 움직이지 않고 정지합니다. 펜던트/조그로 벽에서 떼어 낸 뒤 재시도하세요.");
+                return $"면 여유 확보({label})";
+            }
+            return null;
+        }
+
+        // 직선 이동 2번(물러나며 자세 돌리기 → 벽과 나란히 하강) + 짧은 관절 이동 1번.
+        async Task<string?> TryDescentAsync()
+        {
+            // 경유점 XY 를 모르면 벽과 나란히 수직 하강만 본다.
+            var targetPos = new[] { targetPose?[0] ?? pose[0], targetPose?[1] ?? pose[1], targetZ };
+            var before = rejects.Count;
+            var plan = await FindDescentChainAsync(
+                (p, seed) => cobot.Rpc.GetInverseKinNearestAsync(p, seed, ctx.Tool, 0, ct),
+                pose, curJ, wallPoint, wallOut, targetRaw, targetPos, targetPose, targetName, Wall, Self, rejects);
+            tried += rejects.Count - before + (plan is null ? 0 : 1);
+            if (plan is null) return null;
+
+            var c = plan.Candidate;
+            var label = c.Label(targetName);
+            logger.LogInformation(
+                "기준 자세 복귀: {Label} — ① [{A}] 관절 [{JA}] → ② [{B}] 관절 [{JB}] → {Target} 관절 이동 (거부 {Count}건)",
+                label, string.Join(", ", c.AEnd.Select(v => v.ToString("0.#"))), string.Join(", ", plan.JointsA.Select(v => v.ToString("0.0"))),
+                string.Join(", ", c.BEnd.Select(v => v.ToString("0.#"))), string.Join(", ", plan.JointsB.Select(v => v.ToString("0.0"))),
+                targetName, rejects.Count - before);
+            if (plan.MoveA)
+            {
+                var rcA = await cobot.Rpc.MoveLAsync(c.AEnd, jointPos: plan.JointsA, tool: ctx.Tool, user: 0, vel: ctx.Velocity, ct: ct);
+                if (rcA != 0)
+                    throw new InvalidOperationException(
+                        $"{label} ① 물러나기 실패 rc={rcA}{FairinoErrorCodes.Suffix(rcA)} — 정지합니다. 펜던트/조그로 벽에서 떼어 낸 뒤 재시도하세요.");
+            }
+            var rcB = await cobot.Rpc.MoveLAsync(c.BEnd, jointPos: plan.JointsB, tool: ctx.Tool, user: 0, vel: ctx.Velocity, ct: ct);
+            if (rcB != 0)
+                throw new InvalidOperationException(
+                    $"{label} ② 하강 실패 rc={rcB}{FairinoErrorCodes.Suffix(rcB)} — 정지합니다. 펜던트/조그로 벽에서 떼어 낸 뒤 재시도하세요.");
+            return label;
+        }
     }
+
+    /// <summary>벽면 후퇴의 경로 검증이 막힘(관절 튐·손목·차체) — 팔은 움직이지 않았다.</summary>
+    internal sealed class RetractPathBlockedException(string message) : InvalidOperationException(message);
 
     /// <summary>② 평면 경유 역순 복귀의 경로 검증이 막힘 — 팔은 움직이지 않았다.</summary>
     internal sealed class RetraceBlockedException(string message) : InvalidOperationException(message);
