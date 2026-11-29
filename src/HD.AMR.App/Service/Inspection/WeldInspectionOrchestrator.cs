@@ -94,6 +94,7 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
 
     private readonly OperationLogService _opLog;
     private readonly SequenceRunGate _runGate;
+    private readonly WallFlatnessService? _flatness;
 
     public WeldInspectionOrchestrator(
         IServiceScopeFactory scopeFactory,
@@ -106,8 +107,10 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
         OperationLogService opLog,
         SequenceRunGate runGate,
         ILogger<WeldInspectionOrchestrator> logger,
-        AcsTestCaptureTarget? testTarget = null)
+        AcsTestCaptureTarget? testTarget = null,
+        WallFlatnessService? flatness = null)
     {
+        _flatness = flatness;
         _vdaSettings = vdaSettings.Value;
         _testTarget = testTarget;
         _opLog = opLog;
@@ -362,6 +365,9 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
             _bundleSeamW.Clear();
             _bundlePitchScale.Clear();
             _dissolvedBundles.Clear();
+            // 앞 노드에서 마감하지 못한 묶음 평탄도는 여기서 마감한다(끝 TASK 실패·중단 등).
+            if (_flatness is not null)
+                _ = _flatness.FlushAllAsync("새 묶음 계획 시작으로 마감");
             foreach (var a in assignments)
             {
                 if (a.Role == BundleRole.None) continue;
@@ -917,6 +923,9 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
                 context.Bag[BundleTeach.PitchScaleKey] = pitchScaleForTask;
             if (bundle?.Role == BundleRole.Leader)
                 BundleTeach.Activate(context, bundle);
+            // 평탄도: 같은 묶음 TASK 의 샘플을 이어 묶음 단면 P-V 를 낸다(정차·리프트가 같아 BASE 좌표가 같다).
+            if (bundle?.BundleId is { } flatBundleId)
+                context.Bag[WallFlatnessService.BundleBagKey] = flatBundleId;
             if (needPoint3)
             {
                 context.Bag[Sequence.Steps.WObjPoint3Step.RequiredBagKey] = true;
@@ -948,6 +957,16 @@ public sealed class WeldInspectionOrchestrator : IWeldInspectionExecutor
 
             // 10) 실행 — 취소 전파용 CTS 는 보관(AbortAsync 가 취소).
             runResult = await sequence.RunSequenceAsync(context, stepKeys, runCts.Token);
+
+            // 묶음 마지막 TASK 가 끝나면(성공·실패 무관) 모은 평탄도 샘플로 묶음 P-V 를 남긴다.
+            if (_flatness is not null && bundle?.BundleId is { } doneBundleId)
+            {
+                bool lastOfBundle;
+                lock (_sync)
+                    lastOfBundle = _bundleOrder.LastOrDefault(a => a.BundleId == doneBundleId)?.ActionId == action.ActionId;
+                if (lastOfBundle)
+                    await _flatness.FlushBundleAsync(doneBundleId);
+            }
 
             // 11) 결과 매핑.
             switch (runResult.Outcome)

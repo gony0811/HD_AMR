@@ -71,6 +71,8 @@ builder.Services.AddTransient<LaserTiltCorrector>();   // 레이저 틸트 수�
 // 레이저 고속 기록 모드(Laser.DataLog.*) — 켜면 logs/laser-YYYY-MM-DD.csv 에 100ms 간격 기록.
 builder.Services.AddSingleton<LaserDataLogService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LaserDataLogService>());
+// 벽면 평탄도 기록(Inspection.Flatness.*) — 검사 성공 TASK·묶음마다 단면 P-V 를 logs/flatness-YYYY-MM-DD.csv 에.
+builder.Services.AddSingleton<HD.AMR.App.Service.Inspection.WallFlatnessService>();
 // 최근 평탄면 검출 스냅샷 — 시퀀스/정렬 루틴이 발행하고 카메라 페이지가 표시.
 builder.Services.AddSingleton<FlatDetectionMonitor>();
 

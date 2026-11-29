@@ -52,6 +52,7 @@ public class InspectionRunStep : ISequenceStep
     private readonly ParameterService _param;
     private readonly MissionPauseGate _pauseGate;
     private readonly LaserDisplacementSensorService _laser;
+    private readonly WallFlatnessService _flatness;
     private readonly ILogger<InspectionRunStep> _logger;
 
     /// <summary>비전 CAPTURE_REQ 응답 대기 기본값(초) — 프로필 DelaySec 미설정(0 이하) 시. 검사 프로파일 화면 기본값과 동일.</summary>
@@ -105,9 +106,10 @@ public class InspectionRunStep : ISequenceStep
         bool dryRun, CobotService cobot, VisionInterfaceService vision, GasDetectorService gas,
         IOptions<InspectionSensorSettings> sensor, DrawingService drawing,
         ParameterService param, MissionPauseGate pauseGate, LaserDisplacementSensorService laser,
-        ILogger<InspectionRunStep> logger)
+        WallFlatnessService flatness, ILogger<InspectionRunStep> logger)
     {
         _laser = laser;
+        _flatness = flatness;
         _gas = gas;
         _useGas = sensor.Value.UsesGasDetector;
         _dryRun = dryRun;
@@ -492,6 +494,9 @@ public class InspectionRunStep : ISequenceStep
 
         // 검사 가속도: 순회 동안만 전역 가속도 배율 변경 → finally 에서 기본값 복원(성공·실패·취소 공통).
         var accChanged = await ApplyInspectAccelerationAsync(context, ct);
+        // 벽면 평탄도: 순회 동안 레이저·TCP 를 모아 성공하면 이 TASK(피치)의 단면 P-V 를 남긴다(WallFlatnessService).
+        var flatSampler = await _flatness.IsEnabledAsync() ? new WallFlatnessSampler(_laser, _cobot, ct) : null;
+        IReadOnlyList<WallFlatnessSample>? flatSamples = null;
         try
         {
         for (var i = 0; i < waypoints.Count; i++)
@@ -611,6 +616,11 @@ public class InspectionRunStep : ISequenceStep
         finally
         {
             if (accChanged) await RestoreAccelerationAsync();
+            if (flatSampler is not null)
+            {
+                flatSamples = await flatSampler.StopAsync();
+                await flatSampler.DisposeAsync();
+            }
         }
 
         // 가스 Task 결과 — 오케스트레이터가 SAIGE 결과 본문으로 만들어 ACS actionState 에 싣는다.
@@ -650,7 +660,21 @@ public class InspectionRunStep : ISequenceStep
                     $"{SensorName} 실패율 초과 — {visFail}/{moved} ({failRatio:P0} > 허용 {maxRatio:P0}). {msg}");
         }
 
+        if (flatSamples is not null)
+            msg += await RecordFlatnessAsync(context, profile.Name, flatSamples);
         return StepResult.Ok(msg);
+    }
+
+    /// <summary>성공한 TASK 의 평탄도를 기록하고 요약 끝에 붙일 문구를 돌려준다(계산 못 하면 빈 문자열).</summary>
+    private async Task<string> RecordFlatnessAsync(SequenceContext context, string profileName,
+        IReadOnlyList<WallFlatnessSample> samples)
+    {
+        var bundleId = context.Bag.TryGetValue(WallFlatnessService.BundleBagKey, out var b) ? b as string : null;
+        var info = new WallFlatnessTaskInfo(context.AcsJobRef, context.AcsTaskId, context.WallCode, bundleId, profileName, _dryRun);
+        var result = await _flatness.RecordTaskAsync(info, samples);
+        if (result is null) return "";
+        context.Bag[WallFlatnessService.ResultBagKey] = result;
+        return result.Valid && result.PvMm is { } pv ? $" 평탄도 P-V {pv:0.00}mm({result.Direction} {result.TravelMm:0}mm)." : "";
     }
 
     private double? ReadLaserWd()

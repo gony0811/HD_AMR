@@ -172,6 +172,7 @@ public class ParameterService
             .. FlatCandidateOptions.SeedDefaults(),
             .. LaserFootprintOptions.SeedDefaults(),
             .. LaserDataLogService.SeedDefaults(),
+            .. Inspection.WallFlatnessService.SeedDefaults(),
             (Motion.Fr5Kinematics.LinksKey,
                 Motion.Fr5Kinematics.FormatLinks(Motion.Fr5Kinematics.WeldAmrLinksMm),
                 "코봇 FR5-WML 링크 치수 d1,a2,a3,d4,d5,d6 [mm] — 오프라인 기구학(리치 맵·도달 사전 점검·자기 간섭)이 쓴다. " +
