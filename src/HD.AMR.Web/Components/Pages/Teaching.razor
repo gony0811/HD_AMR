@@ -8,6 +8,7 @@
 @inject CobotService Cobot
 @inject TelescopicService Lift
 @inject ParameterService Param
+@inject CameraService Camera
 @inject ILogger<Teaching> Logger
 @implements IDisposable
 
@@ -396,10 +397,10 @@
                 }, Param,
                 () =>
                 {
-                    _msg = "벽면 후퇴 후 기준 자세로 복귀 중…";
+                    _msg = "기준 자세로 안전 복귀 중(벽 가까우면 후퇴)…";
                     _isErr = false;
                     _ = InvokeAsync(StateHasChanged);
-                });
+                }, Camera);
             _isErr = !r.Ok;
             _msg = TeachingMove.Describe(r, p);
         }

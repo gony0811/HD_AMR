@@ -28,6 +28,13 @@ namespace HD.AMR.App.Service.Sequence.Steps;
 /// 부르는 곳은 ② <see cref="CobotInspectionMoveStep"/>(LINE/CROSS)이다. 같은 anchor 그룹의 연속 task 는
 /// 직전 종료 자세가 그대로면 ②가 이 진입 준비를 건너뛰고 면을 따라 다음 시작점으로 바로 간다(액션 사이 복귀 금지).
 /// </summary>
+/// <summary>
+/// 기준 자세 복귀의 벽면 후퇴를 호출측이 정한다(Teaching 홈 이동).
+/// </summary>
+/// <param name="DistanceMm">후퇴 거리 [mm].</param>
+/// <param name="SkipReason">벽면 후퇴 직전에 불린다 — 문구를 돌려주면 그 이유로 후퇴하지 않고, null 이면 후퇴한다.</param>
+public sealed record WallRetractOptions(double DistanceMm, Func<CancellationToken, Task<string?>>? SkipReason = null);
+
 internal static class SequenceEntry
 {
     /// <summary>홈 도달 판정 관절 허용오차 [도].</summary>
@@ -366,8 +373,10 @@ internal static class SequenceEntry
     /// 경유점(ready·홈 2·상부 면 검사 준비) 위에 있을 때는 벽 앞이 아니므로 벽면 후퇴를 하지 않는다.
     /// 지나온 동작 이름 목록을 돌려준다(이미 기준 자세면 빈 목록).
     /// </summary>
+    /// <param name="retract">주면 벽면 후퇴 거리·실행 여부를 이것으로 정한다(Teaching 홈 이동 — <see cref="WallRetractOptions"/>).
+    /// null 이면 운영 파라미터(<see cref="RetractDistanceMm"/>)로 항상 후퇴한다.</param>
     public static async Task<List<string>> ReturnToBaseAsync(
-        CobotService cobot, SequenceContext ctx, ILogger logger, CancellationToken ct)
+        CobotService cobot, SequenceContext ctx, ILogger logger, CancellationToken ct, WallRetractOptions? retract = null)
     {
         var done = new List<string>();
         var cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
@@ -413,7 +422,12 @@ internal static class SequenceEntry
                 cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
                 if (planarRec is not null) wall = (planarRec.ApproachPoint, planarRec.WallOut);
             }
-            else if (await RetractFromWallAsync(cobot, ctx, logger, ct))
+            else if (retract?.SkipReason is { } gate && await gate(ct) is { } skip)
+            {
+                // 벽에서 충분히 떨어져 있다(Teaching 홈 이동) — 후퇴 없이 경유점으로 관절 이동한다.
+                logger.LogInformation("기준 자세 복귀: 벽면 후퇴 생략 — {Reason}", skip);
+            }
+            else if (await RetractFromWallAsync(cobot, ctx, logger, ct, retract?.DistanceMm))
             {
                 done.Add("벽면 후퇴");
                 cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
@@ -1135,9 +1149,11 @@ internal static class SequenceEntry
     /// 차체 충돌 여유를 확보한다. 성공하면 true.
     /// 끝점이 위험하거나 후퇴 이동이 실패(rc≠0·예외·현재 포즈 조회 실패)하면 <b>더 움직이지 않고 예외</b> —
     /// false 를 돌려주면 호출측이 벽 앞 자세 그대로 경유점으로 MoveJ 해 팔이 벽 쪽으로 휘둘린다(실기 EMO 와 같은 동작).</summary>
+    /// <param name="distanceMm">후퇴 거리 [mm]. null 이면 운영 파라미터(<see cref="RetractDistanceMm"/>).</param>
     public static async Task<bool> RetractFromWallAsync(
-        CobotService cobot, SequenceContext ctx, ILogger logger, CancellationToken ct)
+        CobotService cobot, SequenceContext ctx, ILogger logger, CancellationToken ct, double? distanceMm = null)
     {
+        var dist = distanceMm ?? RetractDistanceMm;
         double[] currentPose;
         try
         {
@@ -1156,7 +1172,7 @@ internal static class SequenceEntry
                 $"벽면 후퇴 불가 — '{WeldSequenceSupport.DepthAxisKey}' 광축 파라미터가 저장돼 있지 않아 벽에서 멀어지는 방향을 " +
                 "알 수 없습니다. 움직이지 않고 정지합니다. 카메라 페이지에서 광축을 설정·저장하거나 펜던트로 벽에서 떼어 내세요.");
 
-        var plan = PlanRetract(currentPose, opticalAxis: opticalAxis);
+        var plan = PlanRetract(currentPose, dist, opticalAxis: opticalAxis);
         var poseText = string.Join(", ", currentPose.Select(v => v.ToString("0.#")));
         var endText = string.Join(", ", plan.EndTcp.Select(v => v.ToString("0.#")));
         if (plan.Blocker is not null)
@@ -1181,14 +1197,14 @@ internal static class SequenceEntry
             if (plan.Horizontal)
             {
                 logger.LogInformation("벽면 직선 후퇴 시작: 현재=[{Pose}], 수평 {Dist}mm(툴Z+ 가 아래를 향함 — 높이 유지) → 끝점=[{End}]",
-                    poseText, RetractDistanceMm, endText);
+                    poseText, dist, endText);
                 rc = await cobot.Rpc.MoveByOffsetAsync(
                     currentPose, user: 0, plan.OffsetBase, tool: ctx.Tool, vel: ctx.Velocity, ct: ct);
             }
             else
             {
                 logger.LogInformation("벽면 직선 후퇴 시작: 현재=[{Pose}], 광축({Axis}) 반대로 {Dist}mm → 끝점=[{End}]",
-                    poseText, opticalAxis, RetractDistanceMm, endText);
+                    poseText, opticalAxis, dist, endText);
                 rc = await cobot.Rpc.MoveByToolOffsetAsync(
                     currentPose, user: 0, plan.ToolOffset, tool: ctx.Tool, vel: ctx.Velocity, ct: ct);
             }
@@ -1200,7 +1216,7 @@ internal static class SequenceEntry
                 throw new InvalidOperationException(RetractFailedMessage($"rc={rc}{FairinoErrorCodes.Suffix(rc)}"));
             }
 
-            logger.LogInformation("벽면 후퇴 완료 ({Dist}mm{Mode})", RetractDistanceMm, plan.Horizontal ? ", 수평" : "");
+            logger.LogInformation("벽면 후퇴 완료 ({Dist}mm{Mode})", dist, plan.Horizontal ? ", 수평" : "");
             return true;
         }
         catch (OperationCanceledException) { throw; }

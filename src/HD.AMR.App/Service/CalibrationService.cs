@@ -37,8 +37,8 @@ public class CalibrationService
     private const string HandEyeSolveKey = "Calib.HandEye.SolveJson";
     private const string ArucoSettingsKey = "Calib.Aruco.SettingsJson";
     private const string RefPointsKey = "Calib.MapRef.PointsJson";
-    private const string HandEyeKey = "Calib.HandEye.Pose";      // JSON double[6] = [x,y,z,rx,ry,rz]
-    private const string HandEyeToolKey = "Calib.HandEye.Tool";  // int — T_T_C 를 측정한 공구 번호
+    internal const string HandEyeKey = "Calib.HandEye.Pose";      // JSON double[6] = [x,y,z,rx,ry,rz]
+    internal const string HandEyeToolKey = "Calib.HandEye.Tool";  // int — T_T_C 를 측정한 공구 번호
     private const string QrMarkersKey = "Calib.Qr.MarkersJson";
     private const string QrStopReferenceKey = "Calib.Qr.StopReferenceJson";
     private const string RegThetaKey = "Calib.MapReg.ThetaDeg";

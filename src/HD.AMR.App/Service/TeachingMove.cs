@@ -22,6 +22,87 @@ public static class TeachingMove
     public static async Task<double> LoadJointVelocityScaleAsync(ParameterService param)
         => await param.GetDoubleAsync(JointVelocityScaleKey) is > 0 and <= 1 and var s ? s : DefaultJointVelocityScale;
 
+    /// <summary>홈 이동(기준 자세 안전 복귀) 때 벽면에서 직선으로 물러나는 거리 파라미터 키 [mm].
+    /// 자동 운전 복귀의 <see cref="Sequence.Steps.SequenceEntry.RetractDistanceKey"/>(기본 300mm)와 별개다.</summary>
+    public const string HomeRetractDistanceKey = "Teaching.HomeRetractDistanceMm";
+    public const double DefaultHomeRetractDistanceMm = 100.0;
+    internal const double MinHomeRetractDistanceMm = 10.0, MaxHomeRetractDistanceMm = 600.0;
+
+    /// <summary>홈 이동 때 벽면 후퇴를 하는 TCP–벽 거리 상한 파라미터 키 [mm] — TCP 가 벽에서 이보다 멀면 후퇴하지 않는다.</summary>
+    public const string HomeRetractTriggerKey = "Teaching.HomeRetractTriggerMm";
+    public const double DefaultHomeRetractTriggerMm = 400.0;
+    internal const double MinHomeRetractTriggerMm = 50.0, MaxHomeRetractTriggerMm = 2000.0;
+
+    /// <summary>depth 프레임이 이보다 오래됐으면 벽 거리를 모르는 것으로 본다.</summary>
+    private static readonly TimeSpan DepthMaxAge = TimeSpan.FromSeconds(1);
+
+    /// <summary>후퇴 거리 파라미터 값 → 쓸 값 [mm]. 비거나 범위 밖이면 기본 100mm.</summary>
+    internal static double ResolveHomeRetractDistance(double? v)
+        => v is { } d && double.IsFinite(d) && d >= MinHomeRetractDistanceMm && d <= MaxHomeRetractDistanceMm
+            ? d : DefaultHomeRetractDistanceMm;
+
+    /// <summary>후퇴 판정 거리 파라미터 값 → 쓸 값 [mm]. 비거나 범위 밖이면 기본 400mm.</summary>
+    internal static double ResolveHomeRetractTrigger(double? v)
+        => v is { } d && double.IsFinite(d) && d >= MinHomeRetractTriggerMm && d <= MaxHomeRetractTriggerMm
+            ? d : DefaultHomeRetractTriggerMm;
+
+    /// <summary>
+    /// depth 카메라 거리(카메라 광학 원점 → 벽, 광축 방향)를 TCP → 벽 거리로 바꾼다.
+    /// 카메라 원점은 TCP 에서 핸드아이 T_T_C 의 평행이동 <paramref name="handEye"/>[0..2] 만큼 떨어져 있으므로
+    /// 그 광축 방향 성분을 더한다(카메라가 TCP 보다 벽에서 멀면 음수 — TCP 가 그만큼 벽에 더 가깝다).
+    /// 카메라 광축이 툴 광축(<paramref name="opticalAxis"/>)과 나란하다고 본다.
+    /// </summary>
+    internal static double TcpWallDistanceMm(double depthMm, IReadOnlyList<double>? handEye, ToolAxisDir opticalAxis)
+    {
+        if (handEye is not { Count: >= 3 }) return depthMm;
+        int col = (int)opticalAxis / 2;
+        double sign = (int)opticalAxis % 2 == 0 ? 1.0 : -1.0;
+        return depthMm + sign * handEye[col];
+    }
+
+    /// <summary>
+    /// 홈 이동 벽면 후퇴 판정 — 후퇴하지 않을 이유를 돌려준다(null = 후퇴).
+    /// TCP 가 벽에서 <paramref name="triggerMm"/> 이하이거나, 벽 거리를 모르면(카메라 미연결·프레임 없음·너무 가까워
+    /// depth 무효) 안전하게 후퇴한다.
+    /// </summary>
+    internal static string? HomeRetractSkipReason(double? tcpWallMm, double triggerMm)
+        => tcpWallMm is { } d && d > triggerMm
+            ? $"TCP–벽 거리 {d:0}mm > {triggerMm:0}mm (벽에서 충분히 떨어짐)"
+            : null;
+
+    /// <summary>현재 depth 프레임으로 TCP–벽 거리 [mm]를 잰다. 모르면 null 과 그 이유.</summary>
+    internal static async Task<(double? Mm, string Detail)> MeasureTcpWallDistanceAsync(
+        CameraService? camera, ParameterService param, ToolAxisDir opticalAxis, int tool, ILogger? logger)
+    {
+        if (camera is null || !camera.IsStreaming) return (null, "카메라 미연결");
+        if (DateTime.UtcNow - camera.LastFrameAt > DepthMaxAge) return (null, "depth 프레임 오래됨");
+        if (Sequence.Steps.WObjPointProbe.CenterDepthMm(camera.LatestDepth) is not { } depth)
+            return (null, "depth 중앙 영역 무효(너무 가깝거나 측정 불가)");
+
+        double[]? handEye = null;
+        try
+        {
+            if (await param.GetAsync(CalibrationService.HandEyeKey) is { } raw)
+                handEye = System.Text.Json.JsonSerializer.Deserialize<double[]>(raw);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger?.LogWarning("[Teaching] 핸드아이 T_T_C 읽기 실패 — depth 거리를 그대로 TCP 거리로 씀: {Msg}", ex.Message);
+        }
+        if (handEye is not { Length: 6 } || handEye.All(v => v == 0))
+        {
+            handEye = null;
+            logger?.LogWarning("[Teaching] 핸드아이 T_T_C 미설정 — depth 거리를 그대로 TCP 거리로 씀");
+        }
+        else if (await param.GetDoubleAsync(CalibrationService.HandEyeToolKey) is { } heTool && (int)heTool != tool)
+        {
+            logger?.LogWarning("[Teaching] 핸드아이 측정 공구({HeTool})와 이동 공구({Tool})가 다름 — TCP–벽 거리가 두 공구 TCP 차이만큼 틀릴 수 있음",
+                (int)heTool, tool);
+        }
+        var mm = TcpWallDistanceMm(depth, handEye, opticalAxis);
+        return (mm, $"depth {depth:0}mm → TCP {mm:0}mm");
+    }
+
     /// <summary>true = 저장된 관절값으로 MoveJ 할 위치(베이스 기준 + 관절값 캡처됨).</summary>
     public static bool UsesJointMove(TeachingPosition p)
         => p.UserFrame is not > 0 && p.J1.HasValue && p.J2.HasValue && p.J3.HasValue
@@ -130,10 +211,12 @@ public static class TeachingMove
     /// <param name="param">주면 기준 자세(홈 위치·_2·_3·_4)로 갈 때 <see cref="NeedsSafeReturn"/> 이면 자동 주문과 같은
     /// 복귀(벽면 후퇴 → 경유 → 기준 자세)를 먼저 한다. 광축 설정을 읽는 데 쓴다.</param>
     /// <param name="onSafeReturn">안전 복귀 직전에 불린다(진행 표시용).</param>
+    /// <param name="camera">안전 복귀의 벽면 후퇴 판정용 depth 카메라 — TCP 가 벽에서 <see cref="HomeRetractTriggerKey"/>(기본 400mm)
+    /// 이하일 때만 <see cref="HomeRetractDistanceKey"/>(기본 100mm) 만큼 물러난다. 벽 거리를 모르면 물러난다.</param>
     public static async Task<RouteMoveResult> MoveAlongRouteAsync(CobotService cobot, IEnumerable<TeachingPosition> all,
         TeachingPosition target, int tool, double vel, double jointVelScale, Action<TeachingPosition>? onStep,
         CancellationToken ct, ILogger? logger = null, TelescopicService? lift = null, Action? onLift = null,
-        ParameterService? param = null, Action? onSafeReturn = null)
+        ParameterService? param = null, Action? onSafeReturn = null, CameraService? camera = null)
     {
         var allList = all as IReadOnlyList<TeachingPosition> ?? all.ToList();
         var cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
@@ -153,8 +236,20 @@ public static class TeachingMove
             await Sequence.Steps.WeldSequenceSupport.LoadOpticalAxisAsync(param, ctx);
             logger?.LogInformation("[Teaching] '{Target}' 이동 — 티칭 위치 밖(현재 관절 [{Cur}]) → 자동 주문과 같은 기준 자세 복귀 먼저",
                 target.Name, string.Join(", ", cur.Select(v => v.ToString("0.0"))));
+            var retractMm = ResolveHomeRetractDistance(await param.GetDoubleAsync(HomeRetractDistanceKey));
+            var triggerMm = ResolveHomeRetractTrigger(await param.GetDoubleAsync(HomeRetractTriggerKey));
+            var retract = new Sequence.Steps.WallRetractOptions(retractMm, async _ =>
+            {
+                // 광축이 없으면 SequenceEntry 가 후퇴 단계에서 정지시킨다 — 여기서는 판정하지 않는다.
+                if (ctx.OpticalAxis is not { } axis) return null;
+                var (mm, detail) = await MeasureTcpWallDistanceAsync(camera, param, axis, tool, logger);
+                var skip = HomeRetractSkipReason(mm, triggerMm);
+                logger?.LogInformation("[Teaching] 벽면 후퇴 판정 — {Detail}, 기준 {Trigger:0}mm 이하면 {Dist:0}mm 후퇴 → {Result}",
+                    detail, triggerMm, retractMm, skip is null ? "후퇴" : "생략");
+                return skip;
+            });
             safeReturn = await Sequence.Steps.SequenceEntry.ReturnToBaseAsync(cobot, ctx,
-                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, ct);
+                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, ct, retract);
             cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
         }
 

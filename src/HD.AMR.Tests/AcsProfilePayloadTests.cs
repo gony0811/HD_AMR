@@ -94,13 +94,15 @@ public class AcsProfilePayloadTests
         Assert.Equal(17, Of("LINE", "PU", "V"));    // 경사면을 따라 오르내리는 용접선은 전용 프로필
         Assert.Equal(17, Of("LINE", "SL", "V"));
         Assert.Equal(18, Of("LINE", "F", "V"));     // 수직벽은 기본 프로필
-        Assert.Equal(9, Of("CROSS4_T1", "F", "H"));
-        Assert.Equal(9, Of("CROSS4", "F", "H"));    // 좌/우 미지정은 면별 기본값(설정 없으면 좌측)
-        Assert.Null(Of("CROSS4_T2", "F", "H"));      // 우측 레시피는 아직 프로필 없음
+        // 십자는 LINE 레시피로 돈다(2026-11-28) — 타입·구 이름 모두 LINE 프로필(주 라인)이 실린다.
+        Assert.Equal(18, Of("CROSS4_T1", "F", "H"));
+        Assert.Equal(18, Of("CROSS4", "F", "H"));
+        Assert.Equal(18, Of("CROSS4_T2", "F", "H"));
+        Assert.Equal(17, Of("CROSS4_T3", "PU", "V"));
         Assert.Equal(13, Of("CROSS3_R0", "SM", "V"));
         Assert.Null(Of("CROSS3_R90", "SM", "H"));   // 프로필을 지정하지 않은 레시피
         Assert.DoesNotContain(table, a => a.SeamType.StartsWith("CORNER"));
-        Assert.Equal(20 * 5, table.Count);    // LINE·CROSS4_T1·구 이름 CROSS4_L·CROSS4(타입 미지정)·CROSS3_R0 × 10면 × 2방향
+        Assert.Equal(20 * 9, table.Count);    // LINE·CROSS4_T1~T4·구 이름 L/R·CROSS4(타입 미지정)·CROSS3_R0 × 10면 × 2방향
     }
 
     [Fact]

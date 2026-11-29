@@ -199,7 +199,17 @@ public class ParameterService
             (Sequence.Steps.SequenceEntry.RetractDistanceKey,
                 Sequence.Steps.SequenceEntry.DefaultRetractDistanceMm.ToString(CultureInfo.InvariantCulture),
                 "홈 복귀 때 벽면에서 직선으로 물러나는 거리(mm) — 광축 반대 방향(상부 챔퍼처럼 툴이 위를 보면 높이 유지·수평). " +
-                "툴 자세를 유지한 직선 이동이라 멀리 물러날수록 손목(J4)이 더 돈다. 저장하면 바로 적용. 100~600 밖이거나 비면 300."),
+                "툴 자세를 유지한 직선 이동이라 멀리 물러날수록 손목(J4)이 더 돈다. 저장하면 바로 적용. 100~600 밖이거나 비면 300. " +
+                "Teaching 페이지 홈 이동은 Teaching.HomeRetractDistanceMm 을 따로 쓴다."),
+            (TeachingMove.HomeRetractDistanceKey,
+                TeachingMove.DefaultHomeRetractDistanceMm.ToString(CultureInfo.InvariantCulture),
+                "Teaching 홈 이동(티칭 위치 밖에서 홈 위치·_2·_3·_4 로 갈 때) 벽면에서 직선으로 물러나는 거리(mm) — 광축 반대 방향. " +
+                "자동 운전 복귀의 inspection.retractDistanceMm 와 별개. 이동할 때마다 읽는다. 10~600 밖이거나 비면 100."),
+            (TeachingMove.HomeRetractTriggerKey,
+                TeachingMove.DefaultHomeRetractTriggerMm.ToString(CultureInfo.InvariantCulture),
+                "Teaching 홈 이동 때 벽면 후퇴를 하는 TCP–벽 거리 상한(mm) — depth 카메라 중앙 거리(핸드아이 T_T_C 로 TCP 기준 환산)가 " +
+                "이 값 이하일 때만 물러나고, 더 멀면 후퇴 없이 기준 자세로 간다. 카메라 미연결 등으로 거리를 모르면 물러난다. " +
+                "이동할 때마다 읽는다. 50~2000 밖이거나 비면 400."),
             (Sequence.Steps.BeadFindStep.RetreatKey, "",
                 "⑦/⑪ 용접선(비드) 못 찾을 때 후퇴 재검출 거리(mm) — 자동 검출이 실패하면 수동 입력 팝업 전에 벽에서 이만큼 물러나 " +
                 "FOV 를 넓혀 다시 찍고, 결과와 상관없이 원래 자리로 돌아온다(찾으면 그 d 로 진행). 0 = 끔. " +

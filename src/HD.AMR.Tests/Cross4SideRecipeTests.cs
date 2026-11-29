@@ -42,41 +42,7 @@ public class Cross4SideRecipeTests : IDisposable
         return p.Id;
     }
 
-    // ── 레시피 선택: ACS 가 보낸 좌/우를 그대로 따른다 ────────────────
-
-    [Theory]
-    [InlineData(SeamTypeKind.Cross4T1, "CROSS4_T1")]
-    [InlineData(SeamTypeKind.Cross4T2, "CROSS4_T2")]
-    [InlineData(SeamTypeKind.Cross, "CROSS4_T1")]   // 타입 미지정 "CROSS4" — 면별 기본값 설정이 없으면 T1
-    public void 좌우_유형은_면과_무관하게_각자의_레시피로_간다(SeamTypeKind seam, string expected)
-    {
-        foreach (var wall in HD.AMR.App.Models.WallCodes.All)
-            Assert.Equal(expected, InspectionRecipeResolver.ResolveRecipeId(seam, wall.Code));
-    }
-
-    [Fact]
-    public void 좌우_미지정_CROSS4_는_면별_기본값으로_고르고_좌우를_밝힌_지령은_그대로_따른다()
-    {
-        var recipes = new[]
-        {
-            new InspectionRecipe { Id = RecipeIds.Cross4T1 },
-            new InspectionRecipe { Id = RecipeIds.Cross4T2, UnspecifiedSideWalls = "SM, SL,XX" },   // 정본 코드가 아닌 XX 는 버린다
-        };
-        var right = InspectionRecipeResolver.Cross4RightWalls(recipes);
-        Assert.Equal(new[] { "SL", "SM" }, right.OrderBy(w => w));
-
-        Assert.Equal("CROSS4_T2", InspectionRecipeResolver.ResolveRecipeId(SeamTypeKind.Cross, "SM", right));
-        Assert.Equal("CROSS4_T2", InspectionRecipeResolver.ResolveRecipeId(SeamTypeKind.Cross, "SL", right));
-        Assert.Equal("CROSS4_T1", InspectionRecipeResolver.ResolveRecipeId(SeamTypeKind.Cross, "PM", right));
-        // ACS 가 좌/우를 밝혔으면 면별 기본값과 반대여도 그대로
-        Assert.Equal("CROSS4_T1", InspectionRecipeResolver.ResolveRecipeId(SeamTypeKind.Cross4T1, "SM", right));
-        Assert.Equal("CROSS4_T2", InspectionRecipeResolver.ResolveRecipeId(SeamTypeKind.Cross4T2, "PM", right));
-        Assert.Null(InspectionRecipeResolver.ResolveRecipeId(SeamTypeKind.Cross, "W03", right));
-
-        Assert.Equal("SM,SL", InspectionRecipeResolver.SerializeWallList(new[] { "SL", "SM" }));   // 정본 표 순
-        Assert.Null(InspectionRecipeResolver.SerializeWallList(Array.Empty<string>()));
-        Assert.Empty(InspectionRecipeResolver.Cross4RightWalls(Array.Empty<InspectionRecipe>()));
-    }
+    // 레시피 선택: 십자는 2026-11-28 부터 모두 LINE 레시피 — Cross4LinePatternTests 참조.
 
     // ── 프로필 선택: 면별 지정이 있으면 그것, 없으면 기본 ─────────────
 
@@ -155,87 +121,6 @@ public class Cross4SideRecipeTests : IDisposable
         Assert.Equal(new Dictionary<string, int> { ["B"] = 7, ["SM"] = 12 }, InspectionRecipeResolver.ParseWallProfiles(json));
         Assert.True(json!.IndexOf("\"B\"", StringComparison.Ordinal) < json.IndexOf("\"SM\"", StringComparison.Ordinal));
         Assert.Null(InspectionRecipeResolver.SerializeWallProfiles(new Dictionary<string, int>()));
-    }
-
-    // ── ACS 지정표 ────────────────────────────────────────────────
-
-    [Fact]
-    public void ACS_지정표에_좌우_유형과_면별_프로필이_실린다()
-    {
-        var table = AcsProfilePayload.BuildAssignments(new[]
-        {
-            new InspectionRecipe { Id = RecipeIds.Cross4T1, InspectionProfileId = 9, WallProfilesJson = "{\"SM\":12}" },
-            new InspectionRecipe { Id = RecipeIds.Cross4T2, InspectionProfileId = 21, UnspecifiedSideWalls = "F" },
-        });
-        int? Of(string type, string wall, string dir) =>
-            table.SingleOrDefault(a => a.SeamType == type && a.WallCode == wall && a.Direction == dir)?.ProfileId;
-
-        Assert.Equal(9, Of("CROSS4_T1", "PM", "H"));
-        Assert.Equal(12, Of("CROSS4_T1", "SM", "H"));
-        Assert.Equal(12, Of("CROSS4_T1", "SM", "V"));
-        Assert.Equal(21, Of("CROSS4_T2", "SM", "H"));
-        // 좌/우 미지정 "CROSS4" 는 실행 때와 같은 면별 기본값으로 실린다 — F 면만 우측, 나머지는 좌측
-        Assert.Equal(9, Of("CROSS4", "PM", "H"));
-        Assert.Equal(12, Of("CROSS4", "SM", "H"));
-        Assert.Equal(21, Of("CROSS4", "F", "H"));
-        Assert.Equal(5 * 20, table.Count);   // T1·구 L 이름·T2·구 R 이름·CROSS4(미지정) × 10면 × 2방향
-    }
-
-    // ── T3·T4: 타입마다 프로필을 따로 지정 ─────────────────────────
-
-    [Theory]
-    [InlineData(SeamTypeKind.Cross4T3, "CROSS4_T3")]
-    [InlineData(SeamTypeKind.Cross4T4, "CROSS4_T4")]
-    public void T3_T4_도_면과_무관하게_각자의_레시피로_간다(SeamTypeKind seam, string expected)
-    {
-        foreach (var wall in HD.AMR.App.Models.WallCodes.All)
-            Assert.Equal(expected, InspectionRecipeResolver.ResolveRecipeId(seam, wall.Code));
-    }
-
-    [Fact]
-    public void 네_타입은_각자_지정한_프로필을_쓰고_면별_지정도_따른다()
-    {
-        var recipes = new[]
-        {
-            new InspectionRecipe { Id = RecipeIds.Cross4T1, InspectionProfileId = 9 },
-            new InspectionRecipe { Id = RecipeIds.Cross4T2, InspectionProfileId = 24 },
-            new InspectionRecipe { Id = RecipeIds.Cross4T3, InspectionProfileId = 31, WallProfilesJson = "{\"SM\":33}" },
-            new InspectionRecipe { Id = RecipeIds.Cross4T4, InspectionProfileId = 41 },
-        };
-        int? Pick(SeamTypeKind seam, string wall)
-        {
-            var id = InspectionRecipeResolver.ResolveRecipeId(seam, wall)!;
-            return InspectionRecipeResolver.SelectProfileId(recipes.Single(r => r.Id == id), wall, InspectionMoveDirection.Horizontal).ProfileId;
-        }
-
-        Assert.Equal(9, Pick(SeamTypeKind.Cross4T1, "SM"));
-        Assert.Equal(24, Pick(SeamTypeKind.Cross4T2, "SM"));
-        Assert.Equal(31, Pick(SeamTypeKind.Cross4T3, "PM"));
-        Assert.Equal(33, Pick(SeamTypeKind.Cross4T3, "SM"));   // T3 의 면별 지정
-        Assert.Equal(41, Pick(SeamTypeKind.Cross4T4, "SM"));
-        Assert.All(new[] { "CROSS4_T1", "CROSS4_T2", "CROSS4_T3", "CROSS4_T4" }, id => Assert.True(InspectionRecipeResolver.IsCross4(id)));
-        Assert.False(InspectionRecipeResolver.IsCross4("CROSS4_L"));
-    }
-
-    [Fact]
-    public void ACS_지정표에_네_타입과_구_이름이_실린다()
-    {
-        var table = AcsProfilePayload.BuildAssignments(new[]
-        {
-            new InspectionRecipe { Id = RecipeIds.Cross4T1, InspectionProfileId = 9 },
-            new InspectionRecipe { Id = RecipeIds.Cross4T2, InspectionProfileId = 24 },
-            new InspectionRecipe { Id = RecipeIds.Cross4T3, InspectionProfileId = 31 },
-            new InspectionRecipe { Id = RecipeIds.Cross4T4, InspectionProfileId = 41 },
-        });
-        int? Of(string type) => table.SingleOrDefault(a => a.SeamType == type && a.WallCode == "SM" && a.Direction == "H")?.ProfileId;
-
-        Assert.Equal(9, Of("CROSS4_T1"));
-        Assert.Equal(24, Of("CROSS4_T2"));
-        Assert.Equal(31, Of("CROSS4_T3"));
-        Assert.Equal(41, Of("CROSS4_T4"));
-        Assert.Equal(9, Of("CROSS4_L"));    // 구 이름 — 구버전 ACS 호환
-        Assert.Equal(24, Of("CROSS4_R"));
-        Assert.Equal(9, Of("CROSS4"));      // 타입 미지정은 면별 기본값(없으면 T1)
     }
 
     // ── 시드·마이그레이션 ─────────────────────────────────────────
