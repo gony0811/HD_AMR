@@ -48,3 +48,25 @@ public class BeadRemeasureMisdetectionTests
         Assert.Same(before.OverlayJpeg, moved.OverlayJpeg);
     }
 }
+
+/// <summary>
+/// 재측정 팝업에서 조그 후 수동 입력 — 실기 2026-11-29 15:17: d=+15.0 → +15.0 이동 → 재검출 0건 → 조그(cross 순 +200mm) 후
+/// 수동 −61.3mm. 조그한 자리의 새 측정이라 이동 전 d 와 비교(이격 증가 판정)하지 않고 다시 센터링해야 한다.
+/// </summary>
+public class BeadManualAfterJogTests
+{
+    [Fact]
+    public void 조그_후_수동_입력은_새_측정이다()
+        => Assert.True(BeadCenteringStep.IsManualAfterJog(
+            new BeadAssistOutcome(BeadAssistKind.Manual, null, "") { Jogs = 3, PeakOffsetMm = -154.7 }));
+
+    [Fact]
+    public void 조그_없는_수동_입력은_종전대로_비교한다()
+        => Assert.False(BeadCenteringStep.IsManualAfterJog(new BeadAssistOutcome(BeadAssistKind.Manual, null, "")));
+
+    [Theory]
+    [InlineData(BeadAssistKind.AutoAccepted)]
+    [InlineData(BeadAssistKind.NotAsked)]
+    public void 자동_결과는_조그_후_수동이_아니다(BeadAssistKind kind)
+        => Assert.False(BeadCenteringStep.IsManualAfterJog(new BeadAssistOutcome(kind, null, "") { Jogs = 1 }));
+}

@@ -339,6 +339,13 @@ public class BeadCenteringStep : ISequenceStep
 
         var residualMm = _weld.DMm(m2);
 
+        // 재측정 팝업에서 조그로 자리를 옮긴 뒤 수동 입력했으면 그 값은 "이동 전 d 와 비교할 잔차"가 아니라 조그한 지금
+        // 자리에서 잰 새 측정이다 — 이격 증가 판정을 하지 않고 그 자리에서 다시 센터링한다(⑦ 수동+조그와 같은 처리).
+        // 실기 2026-11-29 15:17: d=+15.0 → +15.0 이동 → 재검출 0건 → 조그(cross 순 +200mm) 후 수동 −61.3mm 로 "이격 증가" 실패.
+        if (IsManualAfterJog(assist))
+            return await RecenterAfterJogAsync(context, toolAxis, progressAxis, assist, m2, initialDMm, crossMove,
+                residualMm, residualMax, failOnLarge, progressNote, ct);
+
         // 이격이 커졌어도 축 부호가 반대일 때의 모양(재측정 ≈ 이동 전 d + 이동량, 같은 부호 약 2배)이 아니면 재측정 오검출로 본다 —
         // 로그·이미지를 남기고 재측정값을 버린 채 이동 전 측정을 이동량만큼 옮겨(잔차 = d − 이동량) 정상 진행한다.
         // 실기 2026-11-29 10:32 SM L3-R02C10-4: d=+41.1 → +41.1 이동 → 재측정 −111.5(옆 선) 로 "축 부호" 실패.
@@ -414,6 +421,69 @@ public class BeadCenteringStep : ISequenceStep
         return StepResult.Ok(
             $"Bead{_peakId} 센터링 완료 — {crossMove:+0.0;-0.0}mm 이동, " +
             $"잔차 d={residualMm:+0.0;-0.0}mm (이동 전 {initialDMm:+0.0;-0.0}mm), M1 갱신.{recenterNote}{progressNote}{corr1}{assist.Note}{shiftedNote}{ResidualNote(residualWarn)}");
+    }
+
+    /// <summary>재측정 팝업에서 조그로 자리를 옮긴 뒤 수동 입력한 결과인가 — 이동 전 측정과 비교할 수 없다.</summary>
+    internal static bool IsManualAfterJog(BeadAssistOutcome assist)
+        => assist is { Kind: BeadAssistKind.Manual, Jogs: > 0 };
+
+    /// <summary>
+    /// 조그 뒤 수동 재측정 <paramref name="m"/> 을 새 측정으로 보고 그 자리에서 cross 축 d 만큼(비드를 찾았으므로 한계 없이),
+    /// 진행축은 Peak 이격만큼(1회 이동 한계로 자름) 다시 맞춘다. 재검출은 하지 않고 수동 선을 이동량만큼 옮겨 잔차를 낸다.
+    /// </summary>
+    private async Task<StepResult> RecenterAfterJogAsync(SequenceContext context, ToolAxisDir crossAxis,
+        WeldProgressAxis progressAxis, BeadAssistOutcome assist, PeakMeasurement m, double initialDMm, double firstMove,
+        double jogDMm, double residualMax, bool failOnLarge, string progressNote, CancellationToken ct)
+    {
+        var progressMm = ProgressCorrectionMm(assist.PeakOffsetMm,
+            await _param.GetDoubleAsync(PeakCenteringStep.ResidualMaxKey) ?? PeakCenteringStep.DefaultResidualMaxMm);
+        var crossMv = Math.Abs(jogDMm) < SkipMoveMm ? 0.0 : jogDMm;
+        _logger.LogInformation(
+            "Bead{Id} 센터링: 조그 {Jogs}회 후 수동 재측정 d={D:+0.0;-0.0}mm 를 새 측정으로 보고 다시 센터링 — cross {Cross:+0.0;-0.0}mm, " +
+            "진행축 {Prog:+0.0;-0.0}mm (Peak 이격 {Off}mm, 이동 전 d={D0:+0.0;-0.0}mm·첫 이동 {Mv:+0.0;-0.0}mm 와는 비교 안 함)",
+            _peakId, assist.Jogs, jogDMm, crossMv, progressMm,
+            assist.PeakOffsetMm is { } o ? o.ToString("+0.0;-0.0") : "?", initialDMm, firstMove);
+
+        if (crossMv != 0 || progressMm != 0)
+        {
+            var anchor = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+            var offset = new double[6];
+            FlatSurfaceCenteringService.ApplyAxis(offset, crossAxis, crossMv);
+            if (progressMm != 0)
+            {
+                var (progToolAxis, _) = await WeldSequenceSupport.GetProgressToolAxisAsync(_param, progressAxis);
+                FlatSurfaceCenteringService.ApplyAxis(offset, progToolAxis, progressMm);
+            }
+            var rc = await _cobot.Rpc.MoveByToolOffsetAsync(anchor, user: 0, offset,
+                tool: context.Tool, vel: context.Velocity, ct: ct);
+            if (rc != 0)
+                return StepResult.Fail($"Bead{_peakId} 조그 후 재센터링 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.{assist.Note}");
+            await Task.Delay(SettleMs, ct);
+        }
+
+        // 수동 선을 cross 이동량만큼 옮겨 잔차를 낸다(진행축 이동은 cross d 에 영향 없음). 옮길 수 없으면 이동 뒤 d 를 0 으로 본다.
+        var shifted = await _weld.ShiftMeasurementByMoveAsync(_peakId, crossMv, ct, m);
+        var residual = shifted is not null ? _weld.DMm(shifted) : jogDMm - crossMv;
+
+        if (failOnLarge && IsUncorrectableResidual(residual))
+            return StepResult.Fail(
+                $"Bead{_peakId} 조그 후 재센터링 잔차 {residual:+0.0;-0.0}mm 가 점 보정 상한 ±{WObjPointStep.MaxResidualCorrectionMm:0}mm 를 넘습니다 " +
+                $"— 작업물 좌표계가 기울어지므로 중단.{assist.Note}");
+        string? warn = residualMax > 0 && Math.Abs(residual) > residualMax
+            ? $"잔차 {residual:+0.0;-0.0}mm 가 허용 ±{residualMax:0.#}mm 초과 — 그대로 진행"
+            : null;
+
+        context.Bag[WeldSequenceSupport.BeadDMmBagKey(_peakId)] = residual;
+        var corr = RecordPointCorrection(context, crossAxis, residual, "조그 후 수동 재측정 잔차");
+        var (shiftOk, shiftNote) = await ShiftToInspectCamAsync(context, ct);
+        if (!shiftOk)
+            return StepResult.Fail(shiftNote);
+
+        var progNote = progressMm != 0 ? $", 진행축 {progressMm:+0.0;-0.0}mm" : "";
+        return StepResult.Ok(
+            $"Bead{_peakId} 센터링 완료 — {firstMove:+0.0;-0.0}mm 이동 후 재검출 실패, 조그 {assist.Jogs}회 뒤 수동 재측정 " +
+            $"d={jogDMm:+0.0;-0.0}mm 로 다시 센터링(cross {crossMv:+0.0;-0.0}mm{progNote}), 잔차 d={residual:+0.0;-0.0}mm, M1 갱신." +
+            $"{progressNote}{corr}{assist.Note}{shiftNote}{ResidualNote(warn)}");
     }
 
     /// <summary>cross 툴축으로 <paramref name="mm"/> 이동 후 안정화 대기. 실패면 사유.</summary>
