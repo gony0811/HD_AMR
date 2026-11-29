@@ -1424,12 +1424,14 @@ public class WeldTrackingService
     /// 잔차 측정으로 교체한다 — 잔차 d(px) = d1(px) − 이동량(mm)/mm·px⁻¹. 이동은 면과 평행이라 깊이·스케일은 그대로다.
     /// 측정이 없거나 스케일을 쓸 수 없으면 null(슬롯 변경 없음).
     /// </summary>
-    public async Task<PeakMeasurement?> ShiftMeasurementByMoveAsync(int id, double moveMm, CancellationToken ct = default)
+    public async Task<PeakMeasurement?> ShiftMeasurementByMoveAsync(int id, double moveMm, CancellationToken ct = default,
+        PeakMeasurement? source = null)
     {
         await _gate.WaitAsync(ct);
         try
         {
-            var src = id == 1 ? M1 : M2;
+            // source: 이동 전 측정을 직접 넘길 때(재측정이 오검출이라 버리고 이동 전 측정을 이동량만큼 옮길 때).
+            var src = source ?? (id == 1 ? M1 : M2);
             if (src is null) return null;
             var mmpp = EffectiveMmPerPixel(src.DepthZ, src.IrGeometry);
             if (mmpp <= 0) return null;

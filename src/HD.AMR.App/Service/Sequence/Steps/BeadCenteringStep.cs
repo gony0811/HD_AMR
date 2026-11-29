@@ -68,6 +68,55 @@ public class BeadCenteringStep : ISequenceStep
     internal static bool NeedsRecenter(double dMm, double movedMm, double residualMm)
         => IsUncorrectableResidual(residualMm) || Math.Abs(residualMm - (dMm - movedMm)) > MismatchMaxMm;
 
+    /// <summary>
+    /// 이격이 커진 재측정이 축 부호 반대(재측정 ≈ 이동 전 d + 이동량)도, 정상 이동(≈ d − 이동량)도 아닌가 —
+    /// 둘 다와 <see cref="MismatchMaxMm"/> 넘게 다르면 재측정이 다른 선을 잡은 오검출로 본다.
+    /// </summary>
+    internal static bool IsRemeasureMisdetection(double dMm, double movedMm, double residualMm)
+        => double.IsFinite(residualMm)
+           && Math.Abs(residualMm - (dMm + movedMm)) > MismatchMaxMm
+           && Math.Abs(residualMm - (dMm - movedMm)) > MismatchMaxMm;
+
+    /// <summary>재측정 오검출 이미지 저장 폴더 — %LOCALAPPDATA%\HD.AMR\logs\bead-misdetect.</summary>
+    internal static string MisdetectionDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HD.AMR", "logs", "bead-misdetect");
+
+    /// <summary>파일 이름에 못 쓰는 문자를 '_' 로.</summary>
+    internal static string SafeFileToken(string? s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "manual";
+        var bad = Path.GetInvalidFileNameChars();
+        return new string(s.Select(c => bad.Contains(c) ? '_' : c).ToArray());
+    }
+
+    /// <summary>이동 전 측정·재측정 오버레이를 저장한다. 실패해도 시퀀스는 계속(결과 문자열만 반환).</summary>
+    private async Task<string> SaveMisdetectionImagesAsync(SequenceContext context, PeakMeasurement first, PeakMeasurement remeasure)
+    {
+        try
+        {
+            Directory.CreateDirectory(MisdetectionDir);
+            var stem = Path.Combine(MisdetectionDir,
+                $"{DateTime.Now:yyyyMMdd-HHmmss}_{SafeFileToken(context.AcsJobRef)}_P{_peakId}");
+            var saved = new List<string>();
+            if (first.OverlayJpeg is { Length: > 0 } a)
+            {
+                await File.WriteAllBytesAsync(stem + "_1-before.jpg", a);
+                saved.Add(Path.GetFileName(stem + "_1-before.jpg"));
+            }
+            if (remeasure.OverlayJpeg is { Length: > 0 } b)
+            {
+                await File.WriteAllBytesAsync(stem + "_2-remeasure.jpg", b);
+                saved.Add(Path.GetFileName(stem + "_2-remeasure.jpg"));
+            }
+            return saved.Count == 0 ? "오버레이 없음 — 저장 생략" : $"{MisdetectionDir} → {string.Join(", ", saved)}";
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Bead{Id} 재측정 오검출 이미지 저장 실패 — 진행은 계속", _peakId);
+            return $"저장 실패: {ex.Message}";
+        }
+    }
+
     private static string MismatchText(double dMm, double movedMm, double residualMm)
         => $"재측정 {residualMm:+0.0;-0.0}mm 가 기대 잔차 {dMm - movedMm:+0.0;-0.0}mm(이동 전 {dMm:+0.0;-0.0} − 이동 {movedMm:+0.0;-0.0})" +
            (Math.Abs(residualMm - (dMm - movedMm)) > MismatchMaxMm ? $"와 ±{MismatchMaxMm:0}mm 넘게 다름 — 첫 검출 오검출 의심" : " 이지만 점 보정 상한 밖");
@@ -256,7 +305,9 @@ public class BeadCenteringStep : ISequenceStep
         }
 
         // ── peakId=1: 재측정으로 M1 을 잔차로 갱신 (⑫ 정합) + 매핑 검증 ──
-        var (peakRoi, _) = await WeldSequenceSupport.GetPeakRoiAsync(_param, _camera);
+        // 재측정이 M1 을 덮으므로 이동 전 측정을 보관한다 — 재측정 오검출이면 이것을 이동량만큼 옮겨 쓴다.
+        var firstMeasurement = _peakId == 1 ? _weld.M1 : _weld.M2;
+        var (peakRoi, _) =await WeldSequenceSupport.GetPeakRoiAsync(_param, _camera);
         var (beadRoi, _) = await WeldSequenceSupport.GetBeadRoiAsync(_param, _camera);
         if (peakRoi is null || beadRoi is null)
             return StepResult.Fail("재측정용 ROI 를 만들 수 없습니다.");
@@ -284,6 +335,32 @@ public class BeadCenteringStep : ISequenceStep
             return StepResult.Fail($"이동 후 Bead{_peakId} 재측정 결과가 없습니다.{assist.Note}");
 
         var residualMm = _weld.DMm(m2);
+
+        // 이격이 커졌어도 축 부호가 반대일 때의 모양(재측정 ≈ 이동 전 d + 이동량, 같은 부호 약 2배)이 아니면 재측정 오검출로 본다 —
+        // 로그·이미지를 남기고 재측정값을 버린 채 이동 전 측정을 이동량만큼 옮겨(잔차 = d − 이동량) 정상 진행한다.
+        // 실기 2026-11-29 10:32 SM L3-R02C10-4: d=+41.1 → +41.1 이동 → 재측정 −111.5(옆 선) 로 "축 부호" 실패.
+        // 같은 설정으로 앞뒤 job(+43~52 → 잔차 +1~4)은 정상이었다.
+        if (Math.Abs(residualMm) >= Math.Abs(initialDMm) && assist.Kind != BeadAssistKind.Manual
+            && IsRemeasureMisdetection(initialDMm, crossMove, residualMm) && firstMeasurement is not null)
+        {
+            var expected = initialDMm - crossMove;
+            var why = $"재측정 {residualMm:+0.0;-0.0}mm 가 기대 잔차 {expected:+0.0;-0.0}mm·축 부호 반대 시 " +
+                      $"{initialDMm + crossMove:+0.0;-0.0}mm 어느 쪽과도 ±{MismatchMaxMm:0}mm 넘게 다름 — 재측정 오검출로 보고 무시";
+            var saved = await SaveMisdetectionImagesAsync(context, firstMeasurement, m2);
+            _logger.LogWarning(
+                "Bead{Id} 센터링: {Why} (이동 전 d={D:+0.0;-0.0}mm, 이동 {Mv:+0.0;-0.0}mm, 재측정 coverage={Cov:P0}). 이미지: {Saved}",
+                _peakId, why, initialDMm, crossMove, detect2?.Confidence ?? 0, saved);
+            var shiftedFirst = await _weld.ShiftMeasurementByMoveAsync(_peakId, crossMove, ct, firstMeasurement);
+            var residualKept = shiftedFirst is not null ? _weld.DMm(shiftedFirst) : expected;
+            context.Bag[WeldSequenceSupport.BeadDMmBagKey(_peakId)] = residualKept;
+            var corrMis = RecordPointCorrection(context, toolAxis, residualKept, "재측정 오검출 — 이동량 기준 잔차");
+            var (shiftOkMis, shiftNoteMis) = await ShiftToInspectCamAsync(context, ct);
+            if (!shiftOkMis)
+                return StepResult.Fail(shiftNoteMis);
+            return StepResult.Ok(
+                $"Bead{_peakId} 센터링 완료 — {crossMove:+0.0;-0.0}mm 이동. ⚠ {why} — 이동 전 측정을 이동량만큼 옮겨 " +
+                $"잔차 d={residualKept:+0.0;-0.0}mm 로 진행 (이미지 {saved}).{progressNote}{corrMis}{shiftNoteMis}");
+        }
 
         if (Math.Abs(residualMm) >= Math.Abs(initialDMm))
             return StepResult.Fail(
@@ -408,7 +485,10 @@ public class BeadCenteringStep : ISequenceStep
                 "Bead2 센터링: 점2 잔차 재측정 d={Res:+0.0;-0.0}mm (이동 전 {D:+0.0;-0.0}mm, 이동 {Mv:+0.0;-0.0}mm, M2·각도 미변경)",
                 residual, initialDMm, movedMm);
             if (Math.Abs(movedMm) >= 2.0 && Math.Abs(residual) >= Math.Abs(initialDMm))
-                return Skip($"재측정 d={residual:+0.0;-0.0}mm 가 이동 전 {initialDMm:+0.0;-0.0}mm 보다 큼 — 오검출 의심");
+            {
+                var saved = _weld.M2 is { } before ? await SaveMisdetectionImagesAsync(context, before, m) : "이동 전 측정 없음";
+                return Skip($"재측정 d={residual:+0.0;-0.0}mm 가 이동 전 {initialDMm:+0.0;-0.0}mm 보다 큼 — 오검출 의심, 이미지 {saved}");
+            }
             if (!failOnLarge || !NeedsRecenter(initialDMm, movedMm, residual))
                 return (RecordPointCorrection(context, crossAxis, residual, "점2 재측정 잔차"), null, false);
 
