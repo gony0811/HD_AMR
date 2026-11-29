@@ -122,15 +122,19 @@ public static class BundleTeach
     /// 기존 Peak2 이동 1회. <paramref name="fromBead1"/> 이면 비드1 센터링 자세에서 출발(단독·묶음 첫 스텝).
     /// 아니면 현재 TCP 에서 한 피치(묶음 두 번째 이후). 직선으로 목표 좌표에 점프하지 않는다.
     /// </summary>
+    /// <param name="pitchMultiple">한 번에 갈 피치 수(기본 1). 2 이상은 묶음 점2 의 남은 피치를 멈추지 않고 한 번에 간다(⑧ 연속 피치).</param>
+    /// <param name="extraOutwardMm">면 바깥(벽에서 멀어지는) 법선 방향으로 함께 옮길 거리 [mm] — 면 평행 이동일 때만 쓸 수 있다.</param>
     public static async Task<StepResult> MoveOnePitchAsync(
         CobotService cobot, ParameterService param, ILogger logger, SequenceContext context,
-        int pitchDir, bool fromBead1, CancellationToken ct)
+        int pitchDir, bool fromBead1, CancellationToken ct, int pitchMultiple = 1, double extraOutwardMm = 0)
     {
         var pitchMm = await WeldSequenceSupport.GetPitchMmAsync(param, context);
         if (pitchMm <= 0)
             return StepResult.Fail($"'{WeldSequenceSupport.PitchMmKey}' 파라미터가 0 이하입니다.");
+        if (pitchMultiple < 1)
+            return StepResult.Fail($"피치 수 {pitchMultiple} 가 1 미만입니다.");
 
-        var moveMm = pitchMm * pitchDir;
+        var moveMm = pitchMm * pitchDir * pitchMultiple;
         var (progressAxis, _) = await WeldSequenceSupport.ResolveProgressAxisAsync(context, cobot, param, ct);
         var (toolAxis, axisFromParam) = await WeldSequenceSupport.GetProgressToolAxisAsync(param, progressAxis);
         if (!axisFromParam)
@@ -208,14 +212,24 @@ public static class BundleTeach
         if (wallOut is not null
             && WeldSequenceSupport.ToolOffsetParallelToWall(anchor, offset, wallOut) is { } baseMove)
         {
+            if (extraOutwardMm != 0)
+            {
+                var nLen = Math.Sqrt(wallOut[0] * wallOut[0] + wallOut[1] * wallOut[1] + wallOut[2] * wallOut[2]);
+                for (var i = 0; i < 3; i++) baseMove[i] += extraOutwardMm * wallOut[i] / nLen;
+                wallNote = $", 면에서 {extraOutwardMm:0.#}mm 물러남";
+            }
             logger.LogInformation(
-                "피치 이동: 면 평행 BASE 오프셋 [{Dx:+0.0;-0.0}, {Dy:+0.0;-0.0}, {Dz:+0.0;-0.0}]mm ({Src})",
-                baseMove[0], baseMove[1], baseMove[2], normalSrc);
+                "피치 이동: 면 평행 BASE 오프셋 [{Dx:+0.0;-0.0}, {Dy:+0.0;-0.0}, {Dz:+0.0;-0.0}]mm ({Src}{Mul}{Out})",
+                baseMove[0], baseMove[1], baseMove[2], normalSrc,
+                pitchMultiple > 1 ? $", 피치 {pitchMultiple}회 연속" : "",
+                extraOutwardMm != 0 ? $", 법선 바깥 {extraOutwardMm:+0.#;-0.#}mm" : "");
             rc = await cobot.Rpc.MoveByOffsetAsync(anchor, user: 0,
                 new[] { baseMove[0], baseMove[1], baseMove[2], 0.0, 0.0, 0.0 },
                 tool: context.Tool, vel: context.Velocity, ct: ct);
-            wallNote = ", 면 거리 유지";
+            wallNote = ", 면 거리 유지" + wallNote;
         }
+        else if (extraOutwardMm != 0)
+            return StepResult.Fail("연속 피치의 면 거리 보정에는 면 법선이 필요합니다 — 이동하지 않습니다.");
         else
         {
             logger.LogWarning("피치 이동: ② 면 법선 없음 — 툴축 그대로 이동");
@@ -228,7 +242,8 @@ public static class BundleTeach
         await Task.Delay(500, ct);
         return StepResult.Ok(
             $"피치 이동 툴{FlatSurfaceCenteringService.AxisName(toolAxis)} {moveMm:+0.0;-0.0}mm " +
-            $"(pitch={pitchMm:0.#}mm, dir={pitchDir:+0;-0}, 진행축={progressAxis}{unshiftNote}{wallNote}{seamNote}).");
+            $"(pitch={pitchMm:0.#}mm{(pitchMultiple > 1 ? $" × {pitchMultiple}" : "")}, dir={pitchDir:+0;-0}, " +
+            $"진행축={progressAxis}{unshiftNote}{wallNote}{seamNote}).");
     }
 
     /// <summary>진행축 성분만 담은 툴 이동량(x,y,z) — 방향 판정에 검사캠 시프트 역보정이 섞이지 않게 한다.</summary>

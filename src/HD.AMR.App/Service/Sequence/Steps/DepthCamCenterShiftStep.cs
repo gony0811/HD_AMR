@@ -46,31 +46,53 @@ public class DepthCamCenterShiftStep : ISequenceStep
         // 순수 모션 단계 — 카메라/검출기 조건은 필요 없다.
         => _cobot.IsConnected ? StepValidation.Ok() : StepValidation.Fail("코봇 RPC 미연결");
 
-    public async Task<StepResult> ExecuteAsync(SequenceContext context, CancellationToken ct)
+    /// <summary>④⁺ 레이저 WD 가 횡복귀에 이 이동을 합쳐 이미 옮겼다는 표시(double[6] 툴 오프셋) — 이 단계는 움직이지 않고 지운다.</summary>
+    public const string MergedShiftBagKey = "depthCamCenterShift.merged";
+
+    /// <summary>합친 이동 기록. 오래된 표시(실행 중단 뒤 세미오토 재실행 등)는 무시하고 정상 이동한다.</summary>
+    public sealed record MergedShift(double[] Offset, DateTime AtUtc);
+
+    internal const double MergedMaxAgeSec = 60;
+
+    /// <summary>이 단계가 할 툴 오프셋. Offset=null 이면 이동할 것이 없음(Note) 또는 실패(Error).</summary>
+    internal static async Task<(double[]? Offset, double OffX, double OffY, string? Note, string? Error)> ComputeShiftAsync(
+        ParameterService param, ILogger logger)
     {
-        var (offX, offY) = await WeldSequenceSupport.GetInspectCamOffsetAsync(_param);
+        var (offX, offY) = await WeldSequenceSupport.GetInspectCamOffsetAsync(param);
         if (Math.Abs(offX) < SkipMoveMm && Math.Abs(offY) < SkipMoveMm)
-            return StepResult.Ok(
-                "검사캠 오프셋 0 — 이동 생략 (시퀀스 페이지 '검사캠 X/Y' 미설정이면 용접라인이 depth 중심에 오지 않을 수 있음).");
+            return (null, offX, offY,
+                "검사캠 오프셋 0 — 이동 생략 (시퀀스 페이지 '검사캠 X/Y' 미설정이면 용접라인이 depth 중심에 오지 않을 수 있음).", null);
 
         if (Math.Abs(offX) > MaxShiftMm || Math.Abs(offY) > MaxShiftMm)
-            return StepResult.Fail(
+            return (null, offX, offY, null,
                 $"검사캠 오프셋 (X{offX:+0.0;-0.0}, Y{offY:+0.0;-0.0})mm 가 한계 ±{MaxShiftMm:0}mm 초과 — " +
                 "시퀀스 페이지 '검사캠 X/Y' 를 확인하세요.");
 
-        var (axX, fromParamX) = await WeldSequenceSupport.GetImageXAxisAsync(_param);
-        var (axY, fromParamY) = await WeldSequenceSupport.GetImageYAxisAsync(_param);
+        var (axX, fromParamX) = await WeldSequenceSupport.GetImageXAxisAsync(param);
+        var (axY, fromParamY) = await WeldSequenceSupport.GetImageYAxisAsync(param);
         if (!fromParamX || !fromParamY)
-            _logger.LogWarning(
+            logger.LogWarning(
                 "이미지→툴축 매핑 파라미터 없음/범위 밖 — 기본 +X/+Y 사용. 카메라 페이지에서 매핑을 설정·저장하세요.");
 
         // 영상 축이 광축(툴 Z)에 매핑돼 있으면 평행이동이 WD 를 바꾼다 — 매핑 오설정으로 보고 거부.
         if (IsDepthAxis(axX) || IsDepthAxis(axY))
-            return StepResult.Fail(
+            return (null, offX, offY, null,
                 $"영상 축 매핑이 툴 Z 를 가리킵니다 (X→{FlatSurfaceCenteringService.AxisName(axX)}, " +
                 $"Y→{FlatSurfaceCenteringService.AxisName(axY)}) — 면과 평행 이동 불가. 카메라 페이지 매핑을 확인하세요.");
 
-        var offset = WeldSequenceSupport.ImageShiftToToolOffset(axX, axY, offX, offY);
+        return (WeldSequenceSupport.ImageShiftToToolOffset(axX, axY, offX, offY), offX, offY, null, null);
+    }
+
+    public async Task<StepResult> ExecuteAsync(SequenceContext context, CancellationToken ct)
+    {
+        if (context.Bag.Remove(MergedShiftBagKey, out var merged) && merged is MergedShift { Offset: { Length: 6 } m } ms
+            && (DateTime.UtcNow - ms.AtUtc).TotalSeconds <= MergedMaxAgeSec)
+            return StepResult.Ok(
+                $"레이저 WD 횡복귀에 합쳐 이미 이동함 — 툴 X{m[0]:+0.0;-0.0} / Y{m[1]:+0.0;-0.0} mm (이동 생략).");
+
+        var (offset, offX, offY, note, error) = await ComputeShiftAsync(_param, _logger);
+        if (error is not null) return StepResult.Fail(error);
+        if (offset is null) return StepResult.Ok(note ?? "이동 생략.");
 
         _logger.LogInformation(
             "[Depth 카메라 센터 평행이동] 영상 ({X:+0.0;-0.0}, {Y:+0.0;-0.0})mm → 툴 오프셋 [{Ox:0.#}, {Oy:0.#}, {Oz:0.#}] (Z·자세 유지)",
@@ -91,5 +113,5 @@ public class DepthCamCenterShiftStep : ISequenceStep
             $"(검사캠 오프셋 영상 {offX:+0.0;-0.0}/{offY:+0.0;-0.0}mm — Bead 센터링 검사캠 시프트의 역이동).");
     }
 
-    private static bool IsDepthAxis(ToolAxisDir axis) => axis is ToolAxisDir.PlusZ or ToolAxisDir.MinusZ;
+    internal static bool IsDepthAxis(ToolAxisDir axis) => axis is ToolAxisDir.PlusZ or ToolAxisDir.MinusZ;
 }

@@ -130,30 +130,66 @@ public class PeakApproachStep : ISequenceStep
     /// <summary>피치 한 번 뒤 감시 — 재기만 하고 <see cref="GuardMinMm"/> 보다 가까울 때만 물러난다.</summary>
     private async Task<StepResult?> GuardPitchDistanceAsync(SequenceContext context, string label, DateTime movedAt,
         CancellationToken ct)
+        => (await GuardPitchDistanceCoreAsync(context, label, movedAt, ct)).Fail;
+
+    /// <summary><see cref="GuardPitchDistanceAsync"/> + 잰 거리(측정 못 했으면 null)와 감시 후 현재 거리(물러났으면 그 거리).</summary>
+    private async Task<(StepResult? Fail, double? Measured, double? Now)> GuardPitchDistanceCoreAsync(
+        SequenceContext context, string label, DateTime movedAt, CancellationToken ct)
     {
-        if (await PrepareDepthAsync(context, label) is not { } prep) return null;
+        if (await PrepareDepthAsync(context, label) is not { } prep) return (null, null, null);
         if (await MeasureAfterMoveAsync(prep.Opts, movedAt, ct) is not { } measured)
         {
             _logger.LogWarning("[Peak2 이동] {Label}: 유효한 깊이 측정값 없음 — 면 거리 확인 생략", label);
-            return null;
+            return (null, null, null);
         }
         var target = context.CameraTargetDistanceMm;
         var (move, blocker) = PlanPitchGuard(measured, target);
         if (blocker is not null)
         {
             _logger.LogWarning("[Peak2 이동] {Label}: {Msg} — 움직이지 않고 정지", label, blocker);
-            return StepResult.Fail($"피치 이동 중 면 거리 이상 ({label}): {blocker}");
+            return (StepResult.Fail($"피치 이동 중 면 거리 이상 ({label}): {blocker}"), measured, null);
         }
         if (move == 0)
         {
             _logger.LogInformation("[Peak2 이동] {Label}: 면 거리 {D:0}mm (안전 {Min:0}mm 이상 — 그대로, 마지막에 맞춤)",
                 label, measured, GuardMinMm);
-            return null;
+            return (null, measured, measured);
         }
-        if (await MoveAlongAxisAsync(context, prep.Axis, move, label, ct) is { } fail) return fail;
+        if (await MoveAlongAxisAsync(context, prep.Axis, move, label, ct) is { } fail) return (fail, measured, null);
         _logger.LogWarning("[Peak2 이동] {Label}: 면 거리 {D:0}mm < 안전 {Min:0}mm — 목표 {T:0}mm 로 {M:0}mm 물러남",
             label, measured, GuardMinMm, target, -move);
-        return null;
+        return (null, measured, measured - move);
+    }
+
+    // ── 연속 피치(2026-11-29) ─────────────────────────────────────────────
+    // 종전엔 피치마다 멈춰 면 거리를 쟀다(피치 4회 = 정지 3번, 회당 감속·정지·측정·재가속 약 4~6s). 이제 첫 피치 뒤 잰 거리 변화로
+    // 면 기울기를 추정하고, 남은 피치를 한 번에 가면서 그 기울기만큼 면에서 물러나 끝 거리가 목표 + 여유가 되게 한다.
+    // 다가가는 보정은 하지 않는다(벽 쪽으로 외삽하지 않음) — 남은 차이는 끝의 점2 거리 맞춤이 잰 값으로 다가간다.
+    // 면이 직선으로 기울면 이동 중 거리는 시작(감시를 통과한 ≥ 270mm)과 끝(목표 + 여유) 사이에 있다.
+
+    /// <summary>연속 피치 사용 여부 파라미터(기본 켬). 끄면 종전처럼 피치마다 멈춰 잰다.</summary>
+    public const string ContinuousPitchKey = "Sequence.Peak2.ContinuousPitch";
+
+    /// <summary>연속 이동 끝 거리 목표 여유 [mm] — 기울기 추정 잡음(코루게이션 ±10mm)을 물러나는 쪽으로 덮는다.</summary>
+    internal const double ContinuousEndMarginMm = 10.0;
+
+    /// <summary>피치당 거리 변화가 이보다 크면 추정을 믿지 않고 종전 방식으로 간다 [mm] — 10° 면이 피치 360mm 에 63mm.</summary>
+    internal const double ContinuousMaxDriftPerPitchMm = 80.0;
+
+    /// <summary>
+    /// 남은 피치를 한 번에 갈 때 면 바깥으로 함께 물러날 거리 [mm](≥ 0). 쓸 수 없으면 null(종전 방식).
+    /// <paramref name="startMm"/> = 첫 피치 전 거리, <paramref name="afterFirstMm"/> = 첫 피치 뒤 잰 거리,
+    /// <paramref name="nowMm"/> = 감시 뒤 현재 거리(물러났으면 그 거리).
+    /// </summary>
+    internal static double? PlanContinuousOutward(double startMm, double afterFirstMm, double nowMm,
+        int remainingPitches, double targetMm)
+    {
+        if (remainingPitches < 1) return null;
+        var drift = afterFirstMm - startMm;   // 피치당 거리 변화(+ = 멀어짐)
+        if (!double.IsFinite(drift) || Math.Abs(drift) > ContinuousMaxDriftPerPitchMm) return null;
+        var predictedEnd = nowMm + drift * remainingPitches;
+        var outward = Math.Max(0, targetMm + ContinuousEndMarginMm - predictedEnd);
+        return outward > DepthKeepMaxRetreatMm ? null : outward;
     }
 
     /// <summary>마지막 피치 뒤 점2 자리에서 목표 거리로 한 번 맞춘다(최대 <see cref="FinalMaxMoves"/>회 이동). 못 맞추면 경고만 하고
@@ -225,6 +261,48 @@ public class PeakApproachStep : ISequenceStep
             context.Progress?.Invoke($"묶음 점2로 면을 따라 피치 {count}회 이동");
 
             StepResult? failed = null;
+            var continuous = count >= 3
+                && (await _param.GetBoolAsync(ContinuousPitchKey) ?? true)
+                && context.Bag.ContainsKey(WeldSequenceSupport.WallOutNormalBagKey);
+            double? startMm = null;
+            if (continuous && await PrepareDepthAsync(context, "연속 피치 시작 거리") is { } prep0)
+                startMm = await _centering.MeasureRoiDistanceAsync(prep0.Opts, ct);
+            var usedContinuous = false;
+            if (continuous && startMm is { } d0)
+            {
+                var first = await BundleTeach.MoveOnePitchAsync(_cobot, _param, _logger, context, sign, fromBead1: true, ct);
+                if (!first.Success) failed = first;
+                else
+                {
+                    var (guardFail, measured, now) = await GuardPitchDistanceCoreAsync(context, $"피치 1/{count}", DateTime.UtcNow, ct);
+                    if (guardFail is not null) failed = guardFail;
+                    else if (measured is { } d1 && now is { } dNow
+                             && PlanContinuousOutward(d0, d1, dNow, count - 1, context.CameraTargetDistanceMm) is { } outward)
+                    {
+                        usedContinuous = true;
+                        _logger.LogInformation(
+                            "[Peak2 이동] 연속 피치: 남은 {N}회를 한 번에 — 면 거리 {D0:0}→{D1:0}mm(피치당 {Drift:+0;-0}mm), 현재 {Now:0}mm, " +
+                            "면에서 {Out:0}mm 물러나며 이동(끝 예상 {End:0}mm)",
+                            count - 1, d0, d1, d1 - d0, dNow, outward, dNow + (d1 - d0) * (count - 1) + outward);
+                        var rest = await BundleTeach.MoveOnePitchAsync(_cobot, _param, _logger, context, sign, fromBead1: false, ct,
+                            pitchMultiple: count - 1, extraOutwardMm: outward);
+                        if (!rest.Success) failed = rest;
+                    }
+                    else
+                    {
+                        _logger.LogInformation("[Peak2 이동] 연속 피치 조건 불충족(거리 측정 없음 또는 변화 과다) — 피치마다 멈춰 진행");
+                        for (var i = 1; i < count && failed is null; i++)
+                        {
+                            var step = await BundleTeach.MoveOnePitchAsync(_cobot, _param, _logger, context, sign, fromBead1: false, ct);
+                            if (!step.Success) { failed = step; break; }
+                            if (i < count - 1
+                                && await GuardPitchDistanceAsync(context, $"피치 {i + 1}/{count}", DateTime.UtcNow, ct) is { } g)
+                                failed = g;
+                        }
+                    }
+                }
+            }
+            else
             for (var i = 0; i < count; i++)
             {
                 var step = await BundleTeach.MoveOnePitchAsync(
@@ -238,7 +316,8 @@ public class PeakApproachStep : ISequenceStep
             if (failed is null && await AlignFinalDistanceAsync(context, DateTime.UtcNow, ct) is { } align)
                 failed = align;
             if (failed is null)
-                return StepResult.Ok($"묶음 점2 추정 완료 — 면 위 피치 {count}회(직선 점프 없음).");
+                return StepResult.Ok($"묶음 점2 추정 완료 — 면 위 피치 {count}회" +
+                                     (usedContinuous ? "(첫 피치 후 나머지 연속 이동)." : "(직선 점프 없음)."));
 
             if (!BundleTeach.TryMarkDissolved(context))
                 return failed;

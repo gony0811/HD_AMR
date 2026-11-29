@@ -407,9 +407,9 @@ public sealed class LaserTiltCorrector
         if (o.NoiseSamples > 0)
         {
             var settle = await _laser.WaitForSettledAsync(o.SettleWindowSamples, o.NoiseIntervalMs,
-                o.StabilizeTimeoutMs, o.MaxSettleSlopeMmPerS, o.SettleSignificance, ct);
+                o.StabilizeTimeoutMs, o.MaxSettleSlopeMmPerS, o.SettleSignificance, ct, o.SettleOnTiltOnly);
             report(settle.Settled
-                ? $"판독 정착 ({(o.SettleMs + sw.ElapsedMilliseconds) / 1000.0:0.0}s, 기울기 < {o.MaxSettleSlopeMmPerS}mm/s)"
+                ? $"판독 정착 ({(o.SettleMs + sw.ElapsedMilliseconds) / 1000.0:0.0}s, {(o.SettleOnTiltOnly ? "채널간 " : "")}기울기 < {o.MaxSettleSlopeMmPerS}mm/s)"
                 : $"판독 정착 한도({o.StabilizeTimeoutMs}ms) 초과 — {string.Join(", ", settle.Reasons)}. 측정을 계속합니다.");
             return;
         }
@@ -514,6 +514,10 @@ public sealed class TiltLevelOptions
 
     /// <summary>정착 판정 유의 배수 — 기울기가 이 배수 × SE 이하면 잡음으로 보고 드리프트로 치지 않는다.</summary>
     public double SettleSignificance { get; init; } = 2.0;
+
+    /// <summary>true(기본) = 정착을 채널 간 차이(틸트를 정하는 성분)로만 판정 — 세 채널이 함께 흐르는 거리 드리프트는 기다리지 않는다
+    /// (<see cref="LaserSettleAnalyzer.Assess"/>). false = 종전 채널별 판정.</summary>
+    public bool SettleOnTiltOnly { get; init; } = true;
 }
 
 /// <summary>수평 보정 결과. <see cref="Jacobian"/> 은 측정된 응답 행렬(측정 전 실패면 null).</summary>

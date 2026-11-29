@@ -135,6 +135,7 @@ public class SequenceService
 
             RunState = SequenceRunState.Running;
             ResetStatuses();
+            context.PlannedStepKeys = selected.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
             await LoadPositionsAsync(context, ct);
             context.Progress = _monitor.Log;   // 스텝 진행 라인 → 모니터 창 콘솔
             _monitor.BeginRun();
@@ -234,6 +235,7 @@ public class SequenceService
             }
 
             RunState = SequenceRunState.Running;
+            context.PlannedStepKeys = new HashSet<string>(StringComparer.Ordinal) { step.Key };
             await LoadPositionsAsync(context, ct);
             context.Progress = _monitor.Log;   // 스텝 진행 라인 → 모니터 창 콘솔
             _monitor.BeginRun();

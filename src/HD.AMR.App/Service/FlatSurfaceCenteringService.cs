@@ -193,6 +193,15 @@ public sealed class DepthDistanceMoveOptions
 
     /// <summary>이 시간보다 오래된 depth 프레임이면 측정하지 않는다(ms) — 스트림 정체 시 같은 값으로 반복 이동 방지.</summary>
     public int MaxFrameAgeMs { get; init; } = 1000;
+
+    /// <summary>
+    /// 깊이 응답 배율 — 툴을 광축으로 1mm 옮길 때 깊이 거리가 바뀌는 양(mm). 지령 이동 = 필요한 거리 변화 ÷ 배율.
+    /// 현장(2026-11-27~29)에서 ③ 의 366mm 접근에 깊이가 ~378mm 줄어(≈1.03) 매번 목표보다 ~10mm 짧게 멈췄다. 1 = 보정 없음.
+    /// </summary>
+    public double ResponseScale { get; init; } = 1.0;
+
+    /// <summary>방금 같은 자리에서 잰 거리(mm) — 주면 이동 전 측정(약 1s)을 생략하고 이 값을 쓴다(예: ③ 이동 후 측정을 ③-1 이 재사용).</summary>
+    public double? KnownDistanceMm { get; init; }
 }
 
 /// <summary>깊이 거리 접근 이동 결과.</summary>
@@ -201,7 +210,11 @@ public sealed class DepthDistanceMoveOptions
 /// <param name="ActualMovedMm">이동 전후 TCP(BASE) 실측 변위 크기 [mm] — 읽지 못했으면 null.</param>
 public sealed record DepthDistanceMoveResult(
     bool Success, double? MeasuredMm, double? MovedMm, string Message,
-    bool NoResponse = false, double? CommandedMm = null, double? ActualMovedMm = null);
+    bool NoResponse = false, double? CommandedMm = null, double? ActualMovedMm = null)
+{
+    /// <summary>이동 전 측정 거리(mm) — 성공 결과에서 이동했을 때만 채운다(응답 배율 학습용).</summary>
+    public double? BeforeMm { get; init; }
+}
 
 /// <summary>카메라 페이지 단계 버튼('카메라 이동'/'레이저 이동') 옵션 — 시퀀스 ④와 같은 값을 넣는다.</summary>
 public sealed class LaserToFlatOptions
@@ -1007,7 +1020,7 @@ public class FlatSurfaceCenteringService
             if (DepthFrameAgeMs > o.MaxFrameAgeMs)
                 return DistFail($"depth 프레임이 {DepthFrameAgeMs:0}ms 동안 갱신되지 않았습니다(한계 {o.MaxFrameAgeMs}ms) — " +
                                 "카메라 스트림을 확인하세요. 움직이지 않습니다.");
-            var measured = await MeasureRoiDistanceAsync(o, ct);
+            var measured = o.KnownDistanceMm ?? await MeasureRoiDistanceAsync(o, ct);
             if (measured is not { } d)
                 return DistFail("유효한 깊이 측정값이 없습니다.");
             if (CheckExpectedDistance(d, o.ExpectedDistanceMm, o.ExpectedToleranceMm, o.ExpectedNearFloorMm) is { } expectedFail)
@@ -1030,11 +1043,14 @@ public class FlatSurfaceCenteringService
                     $"측정 {d:0.#}mm — 이미 목표 {o.TargetDistanceMm:0}mm 범위(이동 생략, 광축 툴{AxisNames[(int)o.DepthAxis]}).");
 
             // ── 이동: 툴 광축(전방) 방향 — d > 목표면 +Δ 전진해 거리가 목표로 줄어든다 ──
+            var scale = double.IsFinite(o.ResponseScale) && o.ResponseScale is >= 0.9 and <= 1.1 ? o.ResponseScale : 1.0;
+            var move = delta / scale;
             var offset = new double[6];
-            ApplyAxis(offset, o.DepthAxis, delta);
+            ApplyAxis(offset, o.DepthAxis, move);
             var anchor = await _cobot.Rpc.GetTcpPoseInBaseAsync(o.Tool, ct);
             Report(progress,
-                $"광축 접근: 툴{AxisNames[(int)o.DepthAxis]} 방향 {delta:+0.#;-0.#}mm → " +
+                $"광축 접근: 툴{AxisNames[(int)o.DepthAxis]} 방향 {move:+0.#;-0.#}mm" +
+                (scale != 1.0 ? $" (거리 변화 {delta:+0.#;-0.#}mm ÷ 응답 배율 {scale:0.000})" : "") + " → " +
                 $"툴 오프셋 [{offset[0]:0.#}, {offset[1]:0.#}, {offset[2]:0.#}]");
             var rc = await _cobot.Rpc.MoveByToolOffsetAsync(anchor, user: 0, offset,
                 tool: o.Tool, vel: o.Velocity, ct: ct);
@@ -1068,9 +1084,10 @@ public class FlatSurfaceCenteringService
             if (CheckDistanceResponse(d, d2, delta, o.TargetDistanceMm, o.ToleranceMm) is { } responseFail)
                 return DistFail(responseFail, d2 ?? d) with { NoResponse = true, CommandedMm = delta, ActualMovedMm = actualMoved };
 
-            return DistOk(d2 ?? d, delta,
+            return DistOk(d2 ?? d, move,
                 $"거리 접근 완료: {d:0.#}→{(d2 is not null ? $"{d2:0.#}" : "?")}mm " +
-                $"(목표 {o.TargetDistanceMm:0}mm, 이동 {delta:+0.#;-0.#}mm, 광축 툴{AxisNames[(int)o.DepthAxis]})");
+                $"(목표 {o.TargetDistanceMm:0}mm, 이동 {move:+0.#;-0.#}mm{(scale != 1.0 ? $", 응답 배율 {scale:0.000}" : "")}, " +
+                $"광축 툴{AxisNames[(int)o.DepthAxis]})") with { BeforeMm = d };
         }
         catch (OperationCanceledException)
         {

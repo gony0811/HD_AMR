@@ -400,7 +400,18 @@ public class LaserWorkingDistanceStep : ISequenceStep
         var offset = InspectionAlignmentAnchor.ReturnOffset(reference, cur, depthAxis);
         double dx = offset[0], dy = offset[1], dz = offset[2];
 
-        if (Math.Abs(dx) < SkipReturnMm && Math.Abs(dy) < SkipReturnMm && Math.Abs(dz) < SkipReturnMm)
+        // 바로 뒤 ④⁺⁺ depth 센터 평행이동이 이번 실행에서 돌면 그 이동을 여기에 합쳐 한 번에 간다 — 둘 다 자세를 유지한
+        // 툴 평행이동이라 합이 같다. 감속·정지·재가속과 안정화 대기 한 번(약 4~5s)이 빠진다. 한계 검사는 횡복귀분에만 한다.
+        double[]? shift = null;
+        if (_key != BundlePoint2Key
+            && context.PlannedStepKeys?.Contains(DepthCamCenterShiftStep.StepKey) == true)
+        {
+            var (s, _, _, _, err) = await DepthCamCenterShiftStep.ComputeShiftAsync(_param, _logger);
+            if (err is null) shift = s;   // 오류면 합치지 않는다 — ④⁺⁺ 가 같은 사유로 실패를 보고한다
+        }
+
+        var returnNeeded = !(Math.Abs(dx) < SkipReturnMm && Math.Abs(dy) < SkipReturnMm && Math.Abs(dz) < SkipReturnMm);
+        if (!returnNeeded && shift is null)
             return (true, "");
 
         double? rawLimit = null;
@@ -412,17 +423,30 @@ public class LaserWorkingDistanceStep : ISequenceStep
                 $"검사 준비 위치 횡복귀량 (X{dx:+0.0;-0.0}, Y{dy:+0.0;-0.0}, Z{dz:+0.0;-0.0})mm 가 한계 ±{maxReturnMm:0}mm 초과 — " +
                 $"앵커 포즈/자세를 확인하세요('{MaxReturnKey}').");
 
-        _logger.LogInformation(
-            "[레이저 WD 거리 조정] {Ref} 정면 횡복귀: 툴 X{Dx:+0.0;-0.0} / Y{Dy:+0.0;-0.0} / Z{Dz:+0.0;-0.0} mm (광축 {Axis}·자세 유지)", refSource, dx, dy, dz, depthAxis);
+        if (!returnNeeded) { dx = dy = dz = 0; offset = new double[6]; }
+        var move = (double[])offset.Clone();
+        var shiftNote = "";
+        if (shift is not null)
+        {
+            for (var i = 0; i < 3; i++) move[i] += shift[i];
+            shiftNote = $" + depth 센터 평행이동(툴 X{shift[0]:+0.0;-0.0}/Y{shift[1]:+0.0;-0.0}mm) 합침";
+        }
 
-        var rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, offset,
+        _logger.LogInformation(
+            "[레이저 WD 거리 조정] {Ref} 정면 횡복귀: 툴 X{Dx:+0.0;-0.0} / Y{Dy:+0.0;-0.0} / Z{Dz:+0.0;-0.0} mm (광축 {Axis}·자세 유지){Shift}",
+            refSource, dx, dy, dz, depthAxis, shiftNote);
+
+        var rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, move,
             tool: context.Tool, vel: context.Velocity, ct: ct);
         if (rc != 0)
             return (false, $"검사 준비 위치 횡복귀 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
 
-        await Task.Delay(300, ct);
+        // depth 센터 이동을 합쳤으면 ④⁺⁺ 의 안정화(500ms)와 같게 기다린다 — 다음은 depth 영상으로 Peak 를 찾는다.
+        await Task.Delay(shift is null ? 300 : 500, ct);
+        if (shift is not null)
+            context.Bag[DepthCamCenterShiftStep.MergedShiftBagKey] = new DepthCamCenterShiftStep.MergedShift(shift, DateTime.UtcNow);
 
-        return (true, $" {refSource} 정면 횡복귀(툴 X{dx:+0.0;-0.0}/Y{dy:+0.0;-0.0}/Z{dz:+0.0;-0.0}mm).");
+        return (true, $" {refSource} 정면 횡복귀(툴 X{dx:+0.0;-0.0}/Y{dy:+0.0;-0.0}/Z{dz:+0.0;-0.0}mm){shiftNote}.");
     }
 
     /// <summary>

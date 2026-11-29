@@ -86,7 +86,7 @@ public class CameraAlignRefineStep : ISequenceStep
             target, AcceptToleranceMm, roiSrc, rx, ry, rw, rh, depthAxis);
         context.Progress?.Invoke($"거리 재정렬 시작 — 목표 {target:0}±{AcceptToleranceMm:0}mm (ROI={roiSrc})");
 
-        var opts = new DepthDistanceMoveOptions
+        DepthDistanceMoveOptions Opts(double? known) => new()
         {
             RoiX = rx, RoiY = ry, RoiW = rw, RoiH = rh,
             TargetDistanceMm = target,
@@ -95,10 +95,24 @@ public class CameraAlignRefineStep : ISequenceStep
             DepthAxis = depthAxis,
             Tool = context.Tool,
             Velocity = context.Velocity,
+            ResponseScale = CameraAlignStep.LearnedResponseScale,
+            KnownDistanceMm = known,
         };
+        var opts = Opts(null);
+
+        // ③ 이 방금 같은 자리에서 잰 이동 후 거리가 있으면 첫 회차 측정(약 1s)을 생략한다.
+        var known = await TakeFreshPostMeasureAsync(context, ct);
+        if (known is { } k)
+            _logger.LogInformation("Sequence [카메라 거리 재정렬] ③ 이동 후 측정 {D:0.#}mm 재사용(같은 자리 — 재측정 생략)", k);
+        var firstMove = true;
 
         var (ok, msg) = await RefineAsync(
-            () => _centering.MoveToDistanceAsync(opts, context.Progress, ct),
+            () =>
+            {
+                var o = firstMove && known is not null ? Opts(known) : opts;
+                firstMove = false;
+                return _centering.MoveToDistanceAsync(o, context.Progress, ct);
+            },
             () => _centering.MeasureRoiDistanceAsync(opts, ct),
             target);
 
@@ -131,6 +145,35 @@ public class CameraAlignRefineStep : ISequenceStep
         return $"⚠ 재정렬 {attempt}회차 깊이 무응답을 경고로 넘김 — 코봇은 {moved:0.#}mm 이동(지령 {cmd:+0.#;-0.#}mm)했는데 " +
                $"깊이 거리(ROI 가장 가까운 점)는 {nearest:0.#}mm. ROI 안 가장 가까운 점이 면이 아닌 물체로 보고 더 다가가지 않습니다 " +
                $"(가장 가까운 물체 {nearest:0}mm ≥ 목표 {targetMm:0}−{NearSlackMm:0}mm). 면 거리는 레이저 WD 단계에서 다시 맞춥니다. [{r.Message}]";
+    }
+
+    /// <summary>③ 의 이동 후 측정을 꺼낸다 — 이 정도 안에서 같은 자리·같은 시각대일 때만 쓴다.</summary>
+    internal const double ReuseMaxPosMm = 1.0, ReuseMaxAgeSec = 15;
+
+    private async Task<double?> TakeFreshPostMeasureAsync(SequenceContext context, CancellationToken ct)
+    {
+        if (!context.Bag.Remove(CameraAlignStep.PostMeasureBagKey, out var v) || v is not CameraAlignStep.PostMeasure pm)
+            return null;
+        if ((DateTime.UtcNow - pm.AtUtc).TotalSeconds > ReuseMaxAgeSec) return null;
+        try
+        {
+            var now = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+            return SamePlace(now, pm.TcpPose) ? pm.DistanceMm : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+    }
+
+    internal static bool SamePlace(double[] a, double[] b)
+    {
+        if (a.Length < 6 || b.Length < 6) return false;
+        var d = Math.Sqrt(Math.Pow(a[0] - b[0], 2) + Math.Pow(a[1] - b[1], 2) + Math.Pow(a[2] - b[2], 2));
+        if (d > ReuseMaxPosMm) return false;
+        for (var i = 3; i < 6; i++)
+        {
+            var diff = Math.Abs(((a[i] - b[i]) % 360 + 540) % 360 - 180);
+            if (diff > 0.2) return false;
+        }
+        return true;
     }
 
     /// <summary>

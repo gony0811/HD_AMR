@@ -47,6 +47,34 @@ public class CameraAlignStep : ISequenceStep
     public static double ResolveDepthOffsetMm(double? raw) =>
         raw is { } v && double.IsFinite(v) && v >= 0 && v <= MaxDepthOffsetMm ? v : DefaultDepthOffsetMm;
 
+    /// <summary>③ 이동 뒤 측정(거리 mm, TCP BASE 포즈, 시각) — ③-1 이 같은 자리면 재측정 없이 쓴다.</summary>
+    internal const string PostMeasureBagKey = "cameraAlign.postMeasure";
+
+    internal sealed record PostMeasure(double DistanceMm, double[] TcpPose, DateTime AtUtc);
+
+    /// <summary>
+    /// 학습한 깊이 응답 배율(<see cref="DepthDistanceMoveOptions.ResponseScale"/>) — ③ 의 큰 접근(≥ <see cref="LearnMinMoveMm"/>)마다
+    /// (이동 전 − 이동 후 깊이) ÷ 지령 이동으로 갱신한다(지수 평활). 프로세스 수명 동안만 유지 — 재기동 후 첫 ③ 은 배율 1 로 움직이고
+    /// 그 결과로 학습한다. 현장 값 ≈ 1.03(366mm 접근에 ~10mm 덜 다가가 ③-1 이 매번 한 번 더 움직였다 — 219회 중 142회).
+    /// </summary>
+    private static double _learnedScale = 1.0;
+    internal static double LearnedResponseScale => Volatile.Read(ref _learnedScale);
+
+    internal const double LearnMinMoveMm = 150, LearnAlpha = 0.5;
+    /// <summary>학습 배율 허용 범위 — 1 보다 작으면 더 많이(벽 쪽으로) 움직이므로 아래쪽은 좁게 둔다.</summary>
+    internal const double MinScale = 0.97, MaxScale = 1.06;
+    /// <summary>한 번 측정한 비율이 이 범위 밖이면 이상치(ROI 에 다른 물체 등)로 보고 학습하지 않는다.</summary>
+    private const double RawRatioMin = 0.9, RawRatioMax = 1.12;
+
+    /// <summary>한 번의 접근 결과로 배율을 갱신한 값. 학습 조건이 아니면 <paramref name="current"/> 그대로.</summary>
+    internal static double UpdateScale(double current, double? beforeMm, double? afterMm, double? movedMm)
+    {
+        if (beforeMm is not { } b || afterMm is not { } a || movedMm is not { } m || Math.Abs(m) < LearnMinMoveMm) return current;
+        var ratio = (b - a) / m;
+        if (!double.IsFinite(ratio) || ratio < RawRatioMin || ratio > RawRatioMax) return current;
+        return Math.Clamp(current + LearnAlpha * (ratio - current), MinScale, MaxScale);
+    }
+
     // 깊이 ROI 파라미터 키 — CameraView 페이지와 공유.
     private const string RoiEnabledKey = "Camera.Depth.Roi.Enabled";
     private const string RoiXKey = "Camera.Depth.Roi.X";
@@ -131,10 +159,13 @@ public class CameraAlignStep : ISequenceStep
             DepthAxis = depthAxis,
             Tool = context.Tool,
             Velocity = context.Velocity,
+            ResponseScale = LearnedResponseScale,
         };
 
+        context.Bag.Remove(PostMeasureBagKey);
         var r = await _centering.MoveToDistanceAsync(Options(expected), progress: context.Progress, ct);
         ct.ThrowIfCancellationRequested();
+        if (r.Success) await AfterSuccessAsync(r, context, ct);
 
         // 로봇은 움직였는데 깊이만 엉뚱하게 변했고, 이동 후 값이 도면 기대(이동분 반영)와 맞으면 처음 값이 면이 아니었던 것 —
         // 경고를 남기고 이동 후 값에서 한 번 더 접근한다.
@@ -145,7 +176,10 @@ public class CameraAlignStep : ISequenceStep
             r = await _centering.MoveToDistanceAsync(Options(waived.ExpectedAfterMm), progress: context.Progress, ct);
             ct.ThrowIfCancellationRequested();
             if (r.Success)
+            {
+                await AfterSuccessAsync(r, context, ct);
                 return StepResult.Ok($"{r.Message} ({waived.Message})");
+            }
         }
 
         // 공용 루틴은 취소를 삼키고 실패 결과로 반환 — 스텝은 기존처럼 취소 예외로 전파한다.
@@ -173,6 +207,29 @@ public class CameraAlignStep : ISequenceStep
         if (Math.Abs(after - expectedAfter) > expectedTolMm) return null;
         return ($"⚠ 깊이 무응답을 넘기고 다시 접근 — 코봇은 {moved:0.#}mm 이동(지령 {cmd:+0.#;-0.#}mm), 이동 후 {after:0}mm 가 " +
                 $"도면 기대 {expectedAfter:0}±{expectedTolMm:0}mm 안이라 처음 값이 면이 아니었던 것으로 봄 [{r.Message}]", expectedAfter);
+    }
+
+    /// <summary>배율 학습 + 이동 후 측정을 ③-1 에 넘긴다. 실패해도 정렬 결과에는 영향 없다.</summary>
+    private async Task AfterSuccessAsync(DepthDistanceMoveResult r, SequenceContext context, CancellationToken ct)
+    {
+        var before = LearnedResponseScale;
+        var after = UpdateScale(before, r.BeforeMm, r.MeasuredMm, r.MovedMm);
+        if (after != before)
+        {
+            Volatile.Write(ref _learnedScale, after);
+            _logger.LogInformation("Sequence [카메라 거리 정렬] 깊이 응답 배율 학습 {Old:0.000} → {New:0.000} (깊이 {B:0.#}→{A:0.#}mm, 이동 {M:+0.#;-0.#}mm)",
+                before, after, r.BeforeMm, r.MeasuredMm, r.MovedMm);
+        }
+        if (r.MeasuredMm is not { } d) return;
+        try
+        {
+            var pose = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+            context.Bag[PostMeasureBagKey] = new PostMeasure(d, pose, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "③ 이동 후 측정 보관 실패 — ③-1 이 다시 잰다");
+        }
     }
 
     /// <summary>카메라 페이지에서 저장한 ROI가 있으면 사용, 없으면 중앙 30% 기본영역. ③-1 재정렬과 공유.</summary>

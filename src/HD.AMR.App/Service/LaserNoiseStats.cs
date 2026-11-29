@@ -328,9 +328,17 @@ public sealed record LaserSettleResult(bool Settled, IReadOnlyList<string> Reaso
 /// </summary>
 public static class LaserSettleAnalyzer
 {
+    /// <summary>
+    /// <paramref name="differentialOnly"/> = true 면 세 채널이 같이 흐르는 성분(공통 거리 드리프트)을 빼고 <b>채널 간 차이</b>만 본다 —
+    /// 틸트(rx/ry)는 채널 간 차이로만 정해지므로, 틸트 측정 전 정착은 이것만 기다리면 된다. 현장 로그(2026-11-27~29)에서
+    /// 모션 뒤 세 채널이 상관 0.97~1.0 으로 함께 0.1~0.5mm/s 흐르는 일이 잦아 정착 대기가 중앙값 2.2s, 21% 는 3s 한도까지 갔다.
+    /// 거리(z)는 뒤의 레이저 WD 단계가 자체 안정화로 다시 잰다.
+    /// </summary>
     public static LaserSettleResult Assess(IReadOnlyList<LaserNoiseSample> window, double maxSlopeMmPerS,
-        double significance, int channelCount = 3)
+        double significance, int channelCount = 3, bool differentialOnly = false)
     {
+        if (differentialOnly && channelCount >= 2)
+            return AssessDifferential(window, maxSlopeMmPerS, significance, channelCount);
         var reasons = new List<string>();
         for (var c = 0; c < channelCount; c++)
         {
@@ -352,6 +360,41 @@ public static class LaserSettleAnalyzer
             if (Math.Abs(slope) > maxSlopeMmPerS && Math.Abs(slope) > significance * se)
                 reasons.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
                     $"CH{c + 1} 드리프트 {slope:+0.###;-0.###}mm/s(±{se:0.###})"));
+        }
+        return new LaserSettleResult(reasons.Count == 0, reasons);
+    }
+
+    /// <summary>채널별 (값 − 세 채널 평균) 기울기로 판정 — 모든 채널이 유효한 샘플만 쓴다.</summary>
+    private static LaserSettleResult AssessDifferential(IReadOnlyList<LaserNoiseSample> window, double maxSlopeMmPerS,
+        double significance, int channelCount)
+    {
+        var t = new List<double>();
+        var rows = new List<double[]>();
+        foreach (var s in window)
+        {
+            if (s.Values.Count < channelCount || s.Valid.Count < channelCount) continue;
+            var ok = true;
+            for (var c = 0; c < channelCount; c++) ok &= s.Valid[c];
+            if (!ok) continue;
+            var mean = 0.0;
+            for (var c = 0; c < channelCount; c++) mean += s.Values[c];
+            mean /= channelCount;
+            var row = new double[channelCount];
+            for (var c = 0; c < channelCount; c++) row[c] = s.Values[c] - mean;
+            t.Add(s.TimeS);
+            rows.Add(row);
+        }
+        if (rows.Count < Math.Max(3, window.Count / 2))
+            return new LaserSettleResult(false, new[] { $"3채널 동시 유효 {rows.Count}/{window.Count}" });
+
+        var reasons = new List<string>();
+        var ts = t.ToArray();
+        for (var c = 0; c < channelCount; c++)
+        {
+            var (slope, se) = SlopeWithError(ts, rows.Select(r => r[c]).ToArray());
+            if (Math.Abs(slope) > maxSlopeMmPerS && Math.Abs(slope) > significance * se)
+                reasons.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"CH{c + 1} 채널간 드리프트 {slope:+0.###;-0.###}mm/s(±{se:0.###})"));
         }
         return new LaserSettleResult(reasons.Count == 0, reasons);
     }

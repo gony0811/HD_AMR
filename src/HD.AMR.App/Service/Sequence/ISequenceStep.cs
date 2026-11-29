@@ -107,6 +107,10 @@ public class SequenceContext
     /// <summary>단계 간 임시 데이터 전달용.</summary>
     public Dictionary<string, object> Bag { get; set; } = new();
 
+    /// <summary>이번 실행에서 돌 단계 키(풀오토·ACS 부분 실행). 단독(세미오토) 실행이면 그 단계 하나.
+    /// 뒤 단계의 이동을 앞 단계 이동에 합칠 때(예: ④⁺ 횡복귀 + ④⁺⁺ depth 센터 이동) 뒤 단계가 실제로 도는지 확인하는 데 쓴다.</summary>
+    public IReadOnlySet<string>? PlannedStepKeys { get; set; }
+
     // ── ① AMR 위치 이동 목표(맵 좌표) — 시퀀스 페이지 테스트 전용. ACS 경로는 order 실행기가 주행하므로 null ──
 
     /// <summary>AMR 목표 x [m]. X/Y/Theta 중 하나라도 null 이면 ① 은 이동 없이 통과.</summary>

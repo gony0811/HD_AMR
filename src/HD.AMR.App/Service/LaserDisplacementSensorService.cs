@@ -492,7 +492,7 @@ public class LaserDisplacementSensorService : BackgroundService
     /// 정착이면 Settled=true, 한도 초과면 false 와 마지막 미정착 사유.
     /// </summary>
     public async Task<LaserSettleResult> WaitForSettledAsync(int windowSamples, int intervalMs, int timeoutMs,
-        double maxSlopeMmPerS, double significance, CancellationToken ct)
+        double maxSlopeMmPerS, double significance, CancellationToken ct, bool differentialOnly = false)
     {
         if (timeoutMs <= 0) return new LaserSettleResult(true, Array.Empty<string>());
         var window = new Queue<LaserNoiseSample>();
@@ -505,7 +505,8 @@ public class LaserDisplacementSensorService : BackgroundService
             while (window.Count > windowSamples) window.Dequeue();
             if (window.Count == windowSamples)
             {
-                last = LaserSettleAnalyzer.Assess(window.ToList(), maxSlopeMmPerS, significance);
+                last = LaserSettleAnalyzer.Assess(window.ToList(), maxSlopeMmPerS, significance,
+                    differentialOnly: differentialOnly);
                 if (last.Settled) return last;
             }
             if (sw.ElapsedMilliseconds >= timeoutMs) return last;
