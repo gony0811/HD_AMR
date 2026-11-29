@@ -112,6 +112,10 @@ public static class WeldSequenceSupport
     /// ⑧이 이 플래그가 있을 때만 시프트 역보정을 합성하고 플래그를 지운다 — 세미오토 순서 이탈 가드.</summary>
     public const string InspectShiftedBagKey = "inspectCam.shifted";
 
+    /// <summary>⑦⁺⑪⁺가 센터링을 끝내고 검사캠 시프트를 <b>이동 없이</b> 점 기록에 넘긴 상태(bool) — 재실행 가드 전용.
+    /// 로봇은 depth 센터링 자리에 있으므로 ⑧은 역보정하지 않고 이 플래그만 지운다(2026-11-29).</summary>
+    public const string BeadCenteredBagKey = "bead.centeredVirtualShift";
+
     /// <summary>② 접근 완료 TCP 포즈(double[6], BASE 기준). ④ 재실행 시 덮어쓰지 않는다.
     /// ② 없이 ④만 실행하면 최초 ④ 시작점으로 초기화한다. 새 ② 접근 또는 UI 초기화 시 교체/삭제.
     /// ④⁺는 WD 조정 후 이 점을 현재 면 평행 평면에 투영해 복귀한다(광축 거리·자세 유지).</summary>

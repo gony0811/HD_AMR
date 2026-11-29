@@ -36,6 +36,10 @@ public class WObjPointStep : ISequenceStep
     /// <summary>점 N 기록 시 더할 비드 잔차 보정(툴 프레임 오프셋 double[6]) Bag 키 — ⑦⁺(점1)·⑪⁺(점2) 센터링이 남긴다.</summary>
     public static string PointCrossCorrectionBagKey(int n) => $"wobj.point{n}CrossCorrection";
 
+    /// <summary>점 N 기록 시 더할 검사캠 시프트(툴 프레임 오프셋 double[6]) Bag 키 — ⑦⁺(점1)·⑪⁺(점2) 센터링이 실제로
+    /// 움직이지 않고 계산만 해 남긴다. 기록 포즈 = 현재(depth 센터링) 포즈 ∘ 이 오프셋 = 예전 실제 시프트 후 포즈. 한 번 쓰면 지운다.</summary>
+    public static string PointInspectShiftBagKey(int n) => $"wobj.point{n}InspectShift";
+
     /// <summary>잔차 보정 사용 여부 파라미터 키(기본 true). false 면 종전처럼 센터링 위치를 그대로 기록한다.</summary>
     public const string ResidualCorrectionKey = "Sequence.WObj.BeadResidualCorrection";
 
@@ -122,6 +126,19 @@ public class WObjPointStep : ISequenceStep
         var pose = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
         await LogProbeAsync(context, pose);   // 진단 — 보정 전(센서가 실제로 있는 자리) 포즈 기준
         string correctionNote = "";
+
+        // 검사캠 시프트(이동 없이 계산만) — 예전에 실제로 시프트한 뒤 읽던 포즈와 같은 값이 된다. 순수 평행 이동이라
+        // 아래 잔차 보정과 순서를 바꿔도 결과가 같다. 다음 기록에 남지 않게 꺼낸 즉시 지운다.
+        if (context.Bag.Remove(PointInspectShiftBagKey(_pointNum), out var sv) && sv is double[] { Length: 6 } shift)
+        {
+            var shifted = ApplyCorrection(pose, shift);
+            _logger.LogInformation(
+                "내부 작업물 좌표계 {Point} 검사캠 시프트(이동 없음): 툴 오프셋 [{Ox:+0.0;-0.0}, {Oy:+0.0;-0.0}, {Oz:+0.0;-0.0}]mm → " +
+                "TCP [{X0:0.0}, {Y0:0.0}, {Z0:0.0}] → [{X:0.0}, {Y:0.0}, {Z:0.0}]",
+                PointName, shift[0], shift[1], shift[2], pose[0], pose[1], pose[2], shifted[0], shifted[1], shifted[2]);
+            correctionNote += $" 검사캠 시프트 툴 [{shift[0]:+0.0;-0.0}, {shift[1]:+0.0;-0.0}, {shift[2]:+0.0;-0.0}]mm 계산 반영(이동 없음).";
+            pose = shifted;
+        }
         if (context.Bag.TryGetValue(PointCrossCorrectionBagKey(_pointNum), out var cv) && cv is double[] { Length: 6 } corr)
         {
             if (await IsCorrectionEnabledAsync())

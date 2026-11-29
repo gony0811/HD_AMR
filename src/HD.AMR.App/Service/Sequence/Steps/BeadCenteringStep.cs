@@ -180,13 +180,16 @@ public class BeadCenteringStep : ISequenceStep
 
         // 이미 검사캠 시프트가 적용된 자리에서 다시 돌면 시프트·센터링 이동이 이중으로 들어가고(⑦⁺는 앵커도 시프트된
         // 포즈로 덮인다) 점1/점2 가 어긋난다 — 세미오토 재실행을 막는다.
-        if (context.Bag.TryGetValue(WeldSequenceSupport.InspectShiftedBagKey, out var shiftedFlag) && shiftedFlag is true)
+        // 검사캠 시프트는 이제 이동 없이 계산만 하지만, 센터링 이동은 여전히 실제로 했으므로 같은 d 로 다시 돌면 이중 이동이다.
+        if ((context.Bag.TryGetValue(WeldSequenceSupport.InspectShiftedBagKey, out var shiftedFlag) && shiftedFlag is true)
+            || (context.Bag.TryGetValue(WeldSequenceSupport.BeadCenteredBagKey, out var centeredFlag) && centeredFlag is true))
             return StepResult.Fail(
-                $"검사캠 시프트가 이미 적용된 상태입니다 — Bead{_peakId} 센터링을 다시 실행하면 이동이 이중으로 들어갑니다. " +
+                $"Bead 센터링이 이미 적용된 상태입니다 — Bead{_peakId} 센터링을 다시 실행하면 이동이 이중으로 들어갑니다. " +
                 "'상태 초기화' 후 시퀀스를 처음부터(또는 Peak/Bead 찾기부터) 다시 실행하세요.");
 
-        // 이전 실행의 잔차 보정이 이번 점 기록에 섞이지 않게 먼저 지운다.
+        // 이전 실행의 잔차 보정·검사캠 시프트가 이번 점 기록에 섞이지 않게 먼저 지운다.
         context.Bag.Remove(WObjPointStep.PointCrossCorrectionBagKey(_peakId));
+        context.Bag.Remove(WObjPointStep.PointInspectShiftBagKey(_peakId));
 
         var (progressAxis, _) = await WeldSequenceSupport.ApplyProgressAxisAsync(_weld, context, _cobot, _param, ct);
         var axisKey = WeldSequenceSupport.CrossToolAxisKey(progressAxis);
@@ -534,11 +537,13 @@ public class BeadCenteringStep : ISequenceStep
         => m is { Manual: true } && Math.Abs(toMm(m) - initialDMm) < 0.05;
 
     /// <summary>
-    /// 검사 카메라 설치 오프셋만큼 2D 개루프 시프트 — 카메라가 영상 (−X, −Y) 방향으로 움직여
-    /// 타깃이 화면상 (+X, +Y) 위치(= 검사 카메라 시야 중심)에 온다. 오프셋이 0 이면 아무것도 안 한다.
-    /// 성공 시 <see cref="WeldSequenceSupport.InspectShiftedBagKey"/> 를 세워 ⑧이 역보정하게 한다.
-    /// peakId=1 이면 시프트 <b>전</b> 포즈(= 센터링 완료 지점)를 앵커로 저장한다 — ⑧이 이 포즈 기준으로
-    /// pitch 이동해 시프트·작업물 좌표계 교시용 이동을 자동 원복한다.
+    /// 검사 카메라 설치 오프셋 시프트를 <b>실제로 움직이지 않고 계산만</b> 한다(2026-11-29) — 카메라가 영상 (−X, −Y)
+    /// 방향으로 움직였을 때의 툴 오프셋을 <see cref="WObjPointStep.PointInspectShiftBagKey"/> 로 넘기면, 바로 뒤의 점 기록
+    /// (⑦⁺→점1, ⑪⁺→점2)이 현재 포즈 ∘ 오프셋(= 예전에 실제로 시프트한 뒤 읽던 포즈)을 기록한다. 이동·안정화 시간이 빠지고
+    /// 로봇은 depth 센터링 자리에 그대로 남는다. 그래서 <see cref="WeldSequenceSupport.InspectShiftedBagKey"/>(⑧ 역보정)는
+    /// 세우지 않고, 재실행 가드만 <see cref="WeldSequenceSupport.BeadCenteredBagKey"/> 로 남긴다. 오프셋이 0 이면 아무것도 안 한다.
+    /// peakId=1 이면 센터링 완료 지점을 앵커로 저장한다 — ⑧이 이 포즈 기준으로 pitch 이동한다.
+    /// 성공만 돌려주지만 종전 호출부(실패 분기)와 맞추려고 (Ok, Note) 형태를 유지한다.
     /// </summary>
     private async Task<(bool Ok, string Note)> ShiftToInspectCamAsync(SequenceContext context, CancellationToken ct)
     {
@@ -550,24 +555,18 @@ public class BeadCenteringStep : ISequenceStep
         if (Math.Abs(offX) < SkipMoveMm && Math.Abs(offY) < SkipMoveMm)
             return (true, "");
 
+        // 재실행 가드 — 종전 InspectShiftedBagKey 와 같은 조건(오프셋이 있을 때)·같은 수명(⑧ 피치 이동이 지움).
+        context.Bag[WeldSequenceSupport.BeadCenteredBagKey] = true;
+
         var (axX, _) = await WeldSequenceSupport.GetImageXAxisAsync(_param);
         var (axY, _) = await WeldSequenceSupport.GetImageYAxisAsync(_param);
-
-        var anchor = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
         var offset = WeldSequenceSupport.ImageShiftToToolOffset(axX, axY, -offX, -offY);
+        context.Bag[WObjPointStep.PointInspectShiftBagKey(_peakId)] = offset;
 
         _logger.LogInformation(
-            "[Bead{Id} 센터링] 검사캠 시프트: 영상 ({X:+0.0;-0.0}, {Y:+0.0;-0.0})mm 역방향 이동 → 툴 오프셋 [{Ox:0.#}, {Oy:0.#}, {Oz:0.#}]",
-            _peakId, offX, offY, offset[0], offset[1], offset[2]);
+            "[Bead{Id} 센터링] 검사캠 시프트(계산만, 이동 안 함): 영상 ({X:+0.0;-0.0}, {Y:+0.0;-0.0})mm 역방향 → 툴 오프셋 [{Ox:0.#}, {Oy:0.#}, {Oz:0.#}] — 점{Id} 기록에 반영",
+            _peakId, offX, offY, offset[0], offset[1], offset[2], _peakId);
 
-        var rc = await _cobot.Rpc.MoveByToolOffsetAsync(anchor, user: 0, offset,
-            tool: context.Tool, vel: context.Velocity, ct: ct);
-        if (rc != 0)
-            return (false, $"검사캠 시프트 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
-
-        await Task.Delay(SettleMs, ct);
-        context.Bag[WeldSequenceSupport.InspectShiftedBagKey] = true;
-
-        return (true, $" 검사캠 시프트 적용(영상 {offX:+0.0;-0.0}/{offY:+0.0;-0.0}mm).");
+        return (true, $" 검사캠 시프트는 이동 없이 점{_peakId} 기록에 반영(영상 {offX:+0.0;-0.0}/{offY:+0.0;-0.0}mm).");
     }
 }

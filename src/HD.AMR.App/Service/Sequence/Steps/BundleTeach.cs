@@ -143,6 +143,8 @@ public static class BundleTeach
 
         double[] anchor;
         var unshiftNote = "";
+        // 검사캠 시프트는 이동 없이 점 기록에만 반영되므로(⑦⁺⑪⁺) 역보정할 것이 없다 — 재실행 가드만 푼다.
+        context.Bag.Remove(WeldSequenceSupport.BeadCenteredBagKey);
         if (fromBead1
             && context.Bag.TryGetValue(WeldSequenceSupport.Bead1CenteredPoseBagKey, out var ap)
             && ap is double[] anchorPose && anchorPose.Length == 6)
