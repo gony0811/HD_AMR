@@ -174,4 +174,53 @@ public class PowerModeServiceTests
         Assert.False(normal.Bypassed);
         Assert.Equal(PowerMode.Critical, normal.CurrentMode);
     }
+
+    [Fact]
+    public void 정상값에서_0으로_급락해_Critical이_되어도_SoC가_돌아오면_Normal로_복귀()
+    {
+        // 2026-11-29 16:01 사례: 39% → 재연결 직후 0 두 번 → CRITICAL 잠김 → 39% 로 돌아와도 order 거부.
+        var s = Fresh();
+        s.Observe(39); s.Observe(39);
+        s.Observe(0); s.Observe(0);
+        Assert.Equal(PowerMode.Critical, s.CurrentMode);
+        s.Observe(39);
+        Assert.Equal(PowerMode.Critical, s.CurrentMode);   // 디바운스
+        s.Observe(39);
+        Assert.Equal(PowerMode.Normal, s.CurrentMode);
+    }
+
+    [Fact]
+    public void 서서히_방전해_들어간_Critical은_종전대로_RESUME까지_유지()
+    {
+        var s = Fresh();
+        s.Observe(25); s.Observe(22); s.Observe(19); s.Observe(15); s.Observe(9); s.Observe(9);
+        Assert.Equal(PowerMode.Critical, s.CurrentMode);
+        s.Observe(39); s.Observe(39); s.Observe(39);
+        Assert.Equal(PowerMode.Critical, s.CurrentMode);
+    }
+
+    [Fact]
+    public void 급락으로_들어간_저전력이라도_실제로_낮은값이_이어지면_유지()
+    {
+        var s = Fresh();
+        s.Observe(50); s.Observe(0); s.Observe(0);   // → Critical (급락)
+        s.Observe(15); s.Observe(15);                // LOW 밴드 — 복귀 조건 아님
+        Assert.Equal(PowerMode.Critical, s.CurrentMode);
+    }
+
+    private static HD.AMR.App.Models.RobotStatus Status(float soc, float volt) => new()
+    {
+        Battery = new HD.AMR.App.Models.BatteryStatus { LevelPercent = soc, Voltage = volt },
+    };
+
+    [Fact]
+    public void SampleSoc_재연결_직후와_전압0_값은_미관측으로_거른다()
+    {
+        var now = new DateTime(2026, 11, 29, 7, 1, 46, DateTimeKind.Utc);
+        Assert.Null(PowerModeService.SampleSoc(null, null, now));
+        Assert.Null(PowerModeService.SampleSoc(Status(0, 0), null, now));                       // BMS 미보고
+        Assert.Null(PowerModeService.SampleSoc(Status(39, 48), now.AddSeconds(-8), now));      // 재연결 8s 뒤
+        Assert.Equal(39f, PowerModeService.SampleSoc(Status(39, 48), now.AddSeconds(-20), now));
+        Assert.Equal(0f, PowerModeService.SampleSoc(Status(0, 44), now.AddMinutes(-5), now));  // 전압 있는 진짜 0%
+    }
 }

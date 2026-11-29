@@ -27,6 +27,9 @@ public class AMRService : BackgroundService
     /// <summary>백그라운드 폴링으로 캐싱된 최신 로봇 상태 (미연결/읽기 실패 시 null)</summary>
     public RobotStatus? LatestStatus { get; private set; }
 
+    /// <summary>마지막 Modbus (재)연결 시각(UTC). 연결 직후 레지스터 값이 0 으로 읽히는 구간을 걸러내는 데 쓴다.</summary>
+    public DateTime? ConnectedAtUtc { get; private set; }
+
     private int _lastCommandedDrivingMode;
     private long _lastDrivingModeCommandUtcTicks;
 
@@ -88,6 +91,7 @@ public class AMRService : BackgroundService
                     _logger.LogDebug("AMR Modbus TCP 연결 시도");
                     await _client.ConnectAsync(stoppingToken);
                     _retryWarned = false;
+                    ConnectedAtUtc = DateTime.UtcNow;
                     _logger.LogInformation("AMR Modbus TCP 연결 완료");
                 }
 
