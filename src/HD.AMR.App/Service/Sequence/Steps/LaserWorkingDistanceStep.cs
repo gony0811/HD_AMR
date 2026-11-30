@@ -72,21 +72,12 @@ public class LaserWorkingDistanceStep : ISequenceStep
     /// <summary>안정화 폴링 간격(ms).</summary>
     private const int PollMs = 150;
 
-    /// <summary>안정 판정 윈도우 — 최근 연속 유효 샘플 수.</summary>
-    private const int StableWindow = 3;
-
-    /// <summary>안정 판정 폭(mm) — 윈도우 내 최대−최소가 이 값 미만이면 안정.</summary>
-    private const double StableBandMm = 0.3;
-
     /// <summary>이동 도착 판정 — TCP 가 앵커에서 이동량만큼(±<see cref="ArriveToleranceMm"/>) 옮겨졌고, 연속 두 폴링 사이
     /// 위치 변화가 <see cref="ArriveStillMm"/> 미만이면 도착으로 본다.</summary>
     internal const double ArriveToleranceMm = 0.3, ArriveStillMm = 0.05;
 
     /// <summary>도착 확인 폴링 간격·한도(ms). 한도를 넘으면 경고만 남기고 측정으로 넘어간다(종전 동작).</summary>
     private const int ArrivePollMs = 50, ArriveTimeoutMs = 5000;
-
-    /// <summary>안정화 대기 한도(ms). 초과 시 측정 실패 처리.</summary>
-    private const int StabilizeTimeoutMs = 8000;
 
     /// <summary>횡복귀 성분별 절대 한계 파라미터 키 [mm]. 초과 시 이동하지 않고 실패 — 앵커/자세 이상 가드.</summary>
     public const string MaxReturnKey = "Sequence.Laser.MaxReturnMm";
@@ -501,20 +492,25 @@ public class LaserWorkingDistanceStep : ISequenceStep
 
     /// <summary>
     /// 레이저 3점 평면 pose 의 Z 가 <b>안정될 때까지</b> 폴링해 안정 윈도우 평균(mm)을 반환한다.
-    /// 최근 <see cref="StableWindow"/>개 연속 유효 샘플의 폭이 <see cref="StableBandMm"/> 미만이면 안정.
-    /// 무효 샘플이 나오면 윈도우를 리셋하고 계속 폴링, <see cref="StabilizeTimeoutMs"/> 초과 시 null.
-    /// 모션 잔여(rc=0 이후에도 이동 중)와 센서 내부 평균화 필터의 수렴 지연을 모두 흡수한다.
+    /// 최근 <see cref="LaserWdStability.StableWindow"/>개 연속 유효 샘플의 폭이 설정 폭(<see cref="LaserWdStability.BandKey"/>,
+    /// 기본 0.3mm) 미만이면 안정. 무효 샘플이 나오면 윈도우를 리셋하고 계속 폴링, 대기 한도(<see cref="LaserWdStability.TimeoutKey"/>,
+    /// 기본 8s) 초과 시 null. 모션 잔여(rc=0 이후에도 이동 중)와 센서 내부 평균화 필터의 수렴 지연을 모두 흡수한다.
+    /// 진동으로 폭이 좁아지지 않으면 <see cref="LaserWdStability.TryVibrationFallback"/> 로 최근 구간 중앙값을 쓴다.
     /// </summary>
     private async Task<(double? Z, string? Note)> SampleStableZAsync(CancellationToken ct)
     {
-        var window = new Queue<double>(StableWindow);
-        var excluded = new Queue<(int Ch, double Dev, double[] Raw)>(StableWindow);
-        string? lastNote = null;
+        var cfg = await LaserWdStability.LoadAsync(_param);
+        var stableWindow = LaserWdStability.StableWindow;
+        var window = new Queue<double>(stableWindow);
+        var excluded = new Queue<(int Ch, double Dev, double[] Raw)>(stableWindow);
+        var history = new List<(double T, double Z)>();   // 연속 유효 샘플(폴백용)
+        var fallbackAfterMs = Math.Min(LaserWdStability.FallbackAfterMs, cfg.TimeoutMs);
+        string? lastNote = null, lastFallbackWhy = null;
         double? lastZ = null;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var samples = 0;
 
-        while (sw.ElapsedMilliseconds < StabilizeTimeoutMs)
+        while (sw.ElapsedMilliseconds < cfg.TimeoutMs)
         {
             ct.ThrowIfCancellationRequested();
 
@@ -526,9 +522,10 @@ public class LaserWorkingDistanceStep : ISequenceStep
                 lastZ = p.Z;
                 window.Enqueue(p.Z);
                 excluded.Enqueue((badCh, dev, raw));
-                if (window.Count > StableWindow) { window.Dequeue(); excluded.Dequeue(); }
+                history.Add((sw.Elapsed.TotalSeconds, p.Z));
+                if (window.Count > stableWindow) { window.Dequeue(); excluded.Dequeue(); }
 
-                if (window.Count == StableWindow && window.Max() - window.Min() < StableBandMm)
+                if (window.Count == stableWindow && window.Max() - window.Min() < cfg.BandMm)
                 {
                     var z = window.Average();
                     _logger.LogInformation(
@@ -539,12 +536,27 @@ public class LaserWorkingDistanceStep : ISequenceStep
                         _logger.LogWarning("[레이저 WD 거리 조정] {Note}", note);
                     return (z, null);
                 }
+
+                // 진동 폴백 — 기본 판정이 한동안 안 되면, 흔들리기만 하고 흐르지 않는 구간의 중앙값을 쓴다.
+                if (cfg.VibrationFallback && sw.ElapsedMilliseconds >= fallbackAfterMs)
+                {
+                    var (fz, why) = LaserWdStability.TryVibrationFallback(history, cfg.FallbackMaxAmplitudeMm);
+                    if (fz is { } zf)
+                    {
+                        _logger.LogWarning(
+                            "[레이저 WD 거리 조정] 진동으로 {Band}mm 폭 안정화가 안 돼 최근 구간 중앙값 사용: z={Z:0.##}mm ({Why}, {Elapsed}ms, 샘플 {N}개)",
+                            cfg.BandMm, zf, why, sw.ElapsedMilliseconds, samples);
+                        return (zf, null);
+                    }
+                    lastFallbackWhy = why;
+                }
             }
             else
             {
                 lastNote = p.Note;
                 window.Clear();   // 무효 구간을 사이에 둔 샘플끼리 안정 판정하지 않는다.
                 excluded.Clear();
+                history.Clear();
             }
 
             await Task.Delay(PollMs, ct);
@@ -552,7 +564,8 @@ public class LaserWorkingDistanceStep : ISequenceStep
 
         return (null, lastZ is null
             ? $"유효 측정 없음 ({lastNote ?? "원인 미상"})"
-            : $"{StabilizeTimeoutMs / 1000.0:0.#}s 내 안정화되지 않음 (마지막 z={lastZ:0.##}mm) — " +
+            : $"{cfg.TimeoutMs / 1000.0:0.#}s 내 안정화되지 않음 (마지막 z={lastZ:0.##}mm" +
+              (lastFallbackWhy is null ? "" : $", 진동 폴백 불가: {lastFallbackWhy}") + ") — " +
               "로봇이 계속 움직이거나 센서 평균화 설정이 과도한지 확인하세요.");
     }
 }

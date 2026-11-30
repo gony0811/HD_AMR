@@ -191,6 +191,19 @@ public class ParameterService
                 Sequence.Steps.LaserWorkingDistanceStep.DefaultMaxReturnMm.ToString(CultureInfo.InvariantCulture),
                 "④⁺ 레이저 WD 뒤 용접선 쪽 횡복귀 한계(mm, 툴 X·Y·Z 성분별) — 평탄면 센터링이 이보다 멀리 옮겨 갔으면 돌아가지 않고 실패한다 " +
                 "(앵커·자세 이상 가드). 실행할 때마다 읽는다. 50~1000 밖이거나 비면 400."),
+            (Sequence.Steps.LaserWdStability.BandKey,
+                Sequence.Steps.LaserWdStability.DefaultBandMm.ToString(CultureInfo.InvariantCulture),
+                "④⁺ 레이저 WD 측정 안정 판정 폭(mm) — 연속 3샘플의 최대−최소가 이보다 작으면 안정으로 보고 그 평균을 쓴다. " +
+                "넓히면 진동 중에도 빨리 통과하지만 측정값 오차가 커진다. 실행할 때마다 읽는다. 0.05~2 밖이거나 비면 0.3."),
+            (Sequence.Steps.LaserWdStability.TimeoutKey,
+                Sequence.Steps.LaserWdStability.DefaultTimeoutSec.ToString(CultureInfo.InvariantCulture),
+                "④⁺ 레이저 WD 측정 안정화 대기 한도(초) — 이 안에 안정되지 않고 진동 폴백도 안 되면 단계 실패. 2~30 밖이거나 비면 8."),
+            (Sequence.Steps.LaserWdStability.FallbackKey, "true",
+                "④⁺ 레이저 WD 진동 폴백 — 3초 동안 안정 판정이 안 되면, 최근 2초가 한쪽으로 흐르지 않고 진폭이 한도 안일 때 그 구간 중앙값을 쓴다. " +
+                "false 면 종전처럼 대기 한도까지 기다렸다 실패."),
+            (Sequence.Steps.LaserWdStability.MaxAmplitudeKey,
+                Sequence.Steps.LaserWdStability.DefaultMaxAmplitudeMm.ToString(CultureInfo.InvariantCulture),
+                "④⁺ 레이저 WD 진동 폴백 진폭 한도(±mm) — 최근 2초 흔들림의 반폭이 이보다 크면 폴백하지 않는다. 0.3~5 밖이거나 비면 2."),
             (Sequence.Steps.CobotInspectionMoveStep.MaxEntryJointTravelKey,
                 Sequence.Steps.CobotInspectionMoveStep.DefaultMaxEntryJointTravelDeg.ToString(CultureInfo.InvariantCulture),
                 "진입 관절 이동 한계(도) — 출발 자세 → 진입 해의 관절별(J1~J5) 최대 이동. 넘으면 가지 전환으로 보고 그 진입점·용접선을 쓰지 않는다 " +
