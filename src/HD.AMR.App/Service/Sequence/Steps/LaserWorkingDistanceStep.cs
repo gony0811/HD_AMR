@@ -370,6 +370,9 @@ public class LaserWorkingDistanceStep : ISequenceStep
     /// 복귀 기준점(②의 용접선 점 S, 없으면 최초 접근점 A)을 지나는 보정 후 광축 직선 위로, 현재 면 평행 평면 안에서
     /// 복귀한다(목표 = P + n·dot(C−P, n)). 현재 광축 거리·자세는 유지한다. 기준점이 없으면 실패한다.
     /// </summary>
+    /// <summary>컨트롤러 '목표 자세 도달 불가' 반환값 — 지령을 받지 않고 거부한다(팔은 움직이지 않음).</summary>
+    internal const int UnreachableRc = 112;
+
     private async Task<(bool Ok, string Note)> ReturnLateralAsync(SequenceContext context, ToolAxisDir depthAxis, CancellationToken ct)
     {
         double[]? reference;
@@ -429,6 +432,27 @@ public class LaserWorkingDistanceStep : ISequenceStep
 
         var rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, move,
             tool: context.Tool, vel: context.Velocity, ct: ct);
+        if (rc == UnreachableRc && shift is not null && context.SeamLeveledInImage)
+        {
+            // 가로 정렬 때문에 depth 센터 평행이동이 위·아래로 가서 닿지 않는다 — 정렬을 되돌리면 그 이동이 용접선을 따라 옆으로 간다.
+            if (await CobotInspectionMoveStep.UnlevelSeamAsync(_cobot, context, depthAxis, _logger, ct) is { } why)
+                _logger.LogWarning("[레이저 WD 거리 조정] 횡복귀 도달 불가 — 가로 정렬 되돌림도 불가: {Why}", why);
+            else
+            {
+                cur = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+                offset = InspectionAlignmentAnchor.ReturnOffset(reference, cur, depthAxis);
+                (dx, dy, dz) = (offset[0], offset[1], offset[2]);
+                if (!returnNeeded) { dx = dy = dz = 0; offset = new double[6]; }
+                move = (double[])offset.Clone();
+                for (var i = 0; i < 3; i++) move[i] += shift[i];
+                shiftNote += " — 가로 정렬로는 닿지 않아 정렬을 되돌리고(세로 진행축) 다시 이동";
+                _logger.LogInformation(
+                    "[레이저 WD 거리 조정] 가로 정렬 되돌린 뒤 횡복귀 재시도: 툴 X{Dx:+0.0;-0.0} / Y{Dy:+0.0;-0.0} / Z{Dz:+0.0;-0.0} mm + depth 센터 평행이동",
+                    dx, dy, dz);
+                rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, move,
+                    tool: context.Tool, vel: context.Velocity, ct: ct);
+            }
+        }
         if (rc != 0)
             return (false, $"검사 준비 위치 횡복귀 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
 

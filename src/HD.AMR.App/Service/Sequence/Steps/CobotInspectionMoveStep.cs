@@ -563,6 +563,48 @@ public class CobotInspectionMoveStep : ISequenceStep
     /// depth 영상에서 가로선(영상 X 축)으로 보이게 한다. 끄면 종전처럼 J6 180° 비틀림만 맞춘다.</summary>
     public const string LevelSeamInImageKey = "inspection.levelSeamInImage";
 
+    /// <summary>② 가로 정렬로 돌린 광축 둘레 각 [도](double) — 되돌릴 때(<see cref="UnlevelSeamAsync"/>) 쓴다.</summary>
+    public const string LevelTwistBagKey = "seam.levelTwistDeg";
+
+    /// <summary>
+    /// 가로 정렬을 도달 때문에 되돌렸다는 표시(bool) — 이 실행은 용접선이 영상 세로로 보이므로 진행축을 ② 용접선 기록에서
+    /// 정한다(<see cref="WeldSequenceSupport.ResolveProgressAxisAsync"/>, 가로 고정 파라미터보다 우선).
+    /// </summary>
+    public const string LevelSkippedForReachBagKey = "seam.levelSkippedForReach";
+
+    /// <summary>
+    /// ② 가로 정렬을 되돌린다(광축 둘레로 정렬 각만큼 반대로, 제자리 회전 — 거의 J6 만 돈다). 정렬하면 depth 카메라가
+    /// 검사캠 위·아래로 가서 depth 센터 평행이동이 위·아래 ~200mm 가 되는데, 맨 위 용접선(바닥 2.36m, BASE 927mm)은 팔이
+    /// 그만큼 올라가지 못한다(실기 2026-12-01 02:09 SM L2-R01C08-1 rc=112). 정렬하지 않으면 그 이동이 용접선을 따라 옆으로
+    /// 가서 닿는다(같은 날 03:03 L2-R01C05-2: 가로 정렬 끔 시험으로 검사 완료, 비전 OK 25/25).
+    /// 되돌리면 이 실행은 <see cref="LevelSkippedForReachBagKey"/> 로 세로 진행축을 쓴다. 성공하면 null, 아니면 사유(움직이지 않음).
+    /// </summary>
+    internal static async Task<string?> UnlevelSeamAsync(
+        CobotService cobot, SequenceContext context, ToolAxisDir opticalAxis, ILogger logger, CancellationToken ct)
+    {
+        if (!context.SeamLeveledInImage || !context.Bag.TryGetValue(LevelTwistBagKey, out var tv) || tv is not double twist)
+            return "② 가로 정렬 기록 없음";
+        var cur = await cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+        var curJ = (await cobot.Rpc.GetActualJointPosAsync(ct: ct)).ToArray();
+        var pose = RotateAboutToolAxis(cur, opticalAxis, -twist);
+        double[] j;
+        try { j = await cobot.Rpc.GetInverseKinNearestAsync(pose, curJ, context.Tool, 0, ct); }
+        catch (InvalidOperationException ex) { return $"되돌릴 자세 도달 불가({ex.Message})"; }
+        var arm = MaxArmTravelExceptJ6(curJ, j);
+        if (arm > MaxLevelArmTravelDeg) return $"J1~J5 {arm:0}° 이동(손목 재구성)";
+        if (WObjAttitude.J6RangeBlocker(curJ[5], j[5]) is { } j6) return j6;
+        var rc = await cobot.Rpc.MoveJAsync(j, pose, tool: context.Tool, user: 0, vel: context.Velocity, ct: ct);
+        if (rc != 0) return $"되돌리는 회전 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}";
+
+        context.SeamLeveledInImage = false;
+        context.Bag.Remove(LevelTwistBagKey);
+        context.Bag[LevelSkippedForReachBagKey] = true;
+        logger.LogInformation(
+            "[Cobot 검사위치 이동] 용접선 가로 정렬 되돌림(도달) — 광축 둘레 {Twist:+0.0;-0.0}°, J6 {J0:0.0}° → {J6:0.0}°. 이 실행은 세로 진행축",
+            -twist, curJ[5], j[5]);
+        return null;
+    }
+
     /// <summary>용접선이 광축과 거의 나란하면(영상 평면 성분 &lt; 이 값) 영상 속 방향이 정의되지 않아 정렬하지 않는다.</summary>
     internal const double MinSeamInPlaneComponent = 0.2;
 
@@ -681,6 +723,8 @@ public class CobotInspectionMoveStep : ISequenceStep
     /// </summary>
     private async Task<string> LevelSeamInPlaceAsync(SequenceContext context, SeamApproachResult seam, CancellationToken ct)
     {
+        context.Bag.Remove(LevelTwistBagKey);
+        context.Bag.Remove(LevelSkippedForReachBagKey);
         bool on;
         try { on = await _param.GetBoolAsync(LevelSeamInImageKey) ?? true; }
         catch { on = true; }
@@ -761,6 +805,7 @@ public class CobotInspectionMoveStep : ISequenceStep
         }
 
         context.SeamLeveledInImage = true;
+        context.Bag[LevelTwistBagKey] = pick.TwistDeg;
         _logger.LogInformation(
             "[Cobot 검사위치 이동] 용접선 가로 정렬 — 제자리 광축 둘레 {Twist:+0.0;-0.0}° (영상 속 기울기 {Phi:+0.0;-0.0}°), J6 {J0:0.0}° → {J6:0.0}°, J1~J5 최대 {Arm:0.0}°",
             pick.TwistDeg, phi, curJ[5], joints[5], MaxArmTravelExceptJ6(curJ, joints));

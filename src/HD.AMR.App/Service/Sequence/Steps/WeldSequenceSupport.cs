@@ -398,7 +398,12 @@ public static class WeldSequenceSupport
     /// ② 가 용접선을 영상 가로선으로 맞췄으면(<see cref="SequenceContext.SeamLeveledInImage"/>) 방향과 무관하게 영상 가로다.
     /// </summary>
     public static WeldProgressAxis GetProgressAxis(SequenceContext context)
-        => ProgressAxisFor(context, ProgressAxisAlwaysHorizontal);
+        => ProgressAxisFor(context, ProgressAxisAlwaysHorizontal && !LevelSkippedForReach(context));
+
+    /// <summary>이 실행이 도달 때문에 ② 가로 정렬을 되돌렸는지(<see cref="CobotInspectionMoveStep.LevelSkippedForReachBagKey"/>) —
+    /// 그러면 용접선이 영상 세로로 보이므로 가로 고정 파라미터를 따르지 않는다.</summary>
+    internal static bool LevelSkippedForReach(SequenceContext context)
+        => context.Bag.TryGetValue(CobotInspectionMoveStep.LevelSkippedForReachBagKey, out var v) && v is true;
 
     /// <summary>
     /// 진행축을 항상 영상 가로로 둘지 — 파라미터(미설정 = 켬). ② 가 툴을 돌려 용접선을 늘 영상 가로선으로 맞추므로
@@ -475,7 +480,7 @@ public static class WeldSequenceSupport
         try { ProgressAxisAlwaysHorizontal = await param.GetBoolAsync(ProgressAxisAlwaysHorizontalKey) ?? true; }
         catch (OperationCanceledException) { throw; }
         catch { /* 파라미터를 못 읽으면 마지막 값 유지 */ }
-        if (ProgressAxisAlwaysHorizontal)
+        if (ProgressAxisAlwaysHorizontal && !LevelSkippedForReach(context))
             return (WeldProgressAxis.Horizontal, "가로 고정 (② 가 용접선을 영상 가로로 정렬)");
 
         var fallback = ProgressAxisFor(context, alwaysHorizontal: false);

@@ -142,6 +142,20 @@ public class SeamLevelTwistTests
         Assert.Equal(WeldProgressAxis.Horizontal, WeldSequenceSupport.GetProgressAxis(c));
     }
 
+    // 도달 때문에 가로 정렬을 되돌린 실행(실기 2026-12-01 SM 맨 위 용접선) — 가로 고정 파라미터가 켜져 있어도 수평 용접선은 영상 세로.
+    [Fact]
+    public void ProgressAxis_LevelSkippedForReach_OverridesAlwaysHorizontal()
+    {
+        var c = new SequenceContext { InspectionDirection = InspectionMoveDirection.Horizontal, SeamLeveledInImage = false };
+        c.Bag[CobotInspectionMoveStep.LevelSkippedForReachBagKey] = true;
+        Assert.True(WeldSequenceSupport.ProgressAxisAlwaysHorizontal);
+        Assert.True(WeldSequenceSupport.LevelSkippedForReach(c));
+        Assert.Equal(WeldProgressAxis.Vertical, WeldSequenceSupport.GetProgressAxis(c));
+
+        c.Bag.Remove(CobotInspectionMoveStep.LevelSkippedForReachBagKey);
+        Assert.Equal(WeldProgressAxis.Horizontal, WeldSequenceSupport.GetProgressAxis(c));   // 평소엔 종전대로 가로 고정
+    }
+
     [Fact]
     public void SeamBaseTransform_ExposesSeamDirectionInBase()
     {
