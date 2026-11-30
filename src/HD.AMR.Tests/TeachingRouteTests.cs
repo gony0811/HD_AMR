@@ -135,4 +135,25 @@ public class TeachingRouteTests
         Assert.False(TeachingMove.NeedsSafeReturn(H15, cur, All));
         Assert.False(TeachingMove.NeedsSafeReturn(Ready, cur, All));
     }
+
+    // 홈 위치_3·_4 로 갈 때 안전 복귀는 작업 준비 위치에서 멈춘다 — 차체에 가장 가까운 홈 위치를 들렀다 나가지 않는다
+    // (실기 2026-11-30 21:40). 홈 위치·홈 위치_2 는 종전대로 홈까지(홈 위치_2 는 홈에서 1.5·1.6 경유).
+    [Fact]
+    public void SafeReturn_StopsAtReady_OnlyForHome3And4()
+    {
+        Assert.True(TeachingMove.StopsAtReadyOnSafeReturn(Taught("home3", 0, 0, 0, 0, 0, 0)));
+        Assert.True(TeachingMove.StopsAtReadyOnSafeReturn(Taught("home4", 0, 0, 0, 0, 0, 0)));
+        Assert.False(TeachingMove.StopsAtReadyOnSafeReturn(Home));
+        Assert.False(TeachingMove.StopsAtReadyOnSafeReturn(Home2));
+        Assert.False(TeachingMove.StopsAtReadyOnSafeReturn(Ready));
+    }
+
+    // 작업 준비 위치에서 홈 위치_3 은 바로 간다(경유 없음).
+    [Fact]
+    public void ReadyToHome3_Direct()
+    {
+        var home3 = Taught("home3", -2.6, -16.7, 125.1, -108.0, 89.5, -179.7);
+        var ready = Taught("ready", -0.5, -20.2, 127.3, -107.4, 89.9, -179.6);
+        Assert.Equal(new[] { "home3" }, Keys(TeachingMove.PlanRoute(home3, J(ready), new[] { Home, ready, home3 })));
+    }
 }

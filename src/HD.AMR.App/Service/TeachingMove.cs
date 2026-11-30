@@ -194,6 +194,13 @@ public static class TeachingMove
         return !all.Any(p => p.IsTaught && UsesJointMove(p) && JointDistance(cur, Joints(p)) <= RouteSnapToleranceDeg);
     }
 
+    /// <summary>
+    /// 안전 복귀가 홈 모드 경로(벽면 후퇴 → 작업 준비 → 홈)로 갈 때 작업 준비 위치에서 멈출 목표 — 홈 위치_3·_4.
+    /// 작업 준비 ↔ 홈 위치_3·_4 는 관절 차가 몇 ° 라 바로 가고, 차체에 가장 가까운 홈 위치를 들렀다 나가지 않는다.
+    /// 홈 위치_2 는 제외 — 홈 위치에서 출발해야 홈 1.5·1.6 경유 경로(<see cref="PlanRoute"/>)를 탄다.
+    /// </summary>
+    internal static bool StopsAtReadyOnSafeReturn(TeachingPosition target) => target.Key is "home3" or "home4";
+
     /// <summary>경로 이동 결과. Rc≠0 이면 <see cref="FailedAt"/> 에서 실패, <see cref="Error"/> 가 있으면 움직이지 않았다.
     /// <see cref="Lift"/> 는 홈/홈 2 도착 후 리프트 하강 결과(대상 아니거나 코봇 이동 실패면 null).</summary>
     public sealed record RouteMoveResult(int Rc, RoutePlan Plan, TeachingPosition? FailedAt = null,
@@ -249,7 +256,8 @@ public static class TeachingMove
                 return skip;
             });
             safeReturn = await Sequence.Steps.SequenceEntry.ReturnToBaseAsync(cobot, ctx,
-                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, ct, retract);
+                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, ct, retract,
+                stopAtReady: StopsAtReadyOnSafeReturn(target));
             cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
         }
 

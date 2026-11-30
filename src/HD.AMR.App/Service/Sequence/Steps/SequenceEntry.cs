@@ -375,8 +375,12 @@ internal static class SequenceEntry
     /// </summary>
     /// <param name="retract">주면 벽면 후퇴 거리·실행 여부를 이것으로 정한다(Teaching 홈 이동 — <see cref="WallRetractOptions"/>).
     /// null 이면 운영 파라미터(<see cref="RetractDistanceMm"/>)로 항상 후퇴한다.</param>
+    /// <param name="stopAtReady">홈 모드 경로에서 작업 준비 위치(ready)에 닿으면 홈까지 가지 않고 멈춘다 — Teaching 에서 홈 위치_3·_4 로
+    /// 갈 때. 홈 위치는 차체에 가장 가까이 접힌 자세라(BASE 927mm 에서 툴 몸체 ↔ 차체 여유 ~13mm) 홈에 들렀다 다시 나가면
+    /// 툴이 차체 쪽으로 붙었다 빠진다(실기 2026-11-30 21:40). ready ↔ 홈 위치_3·_4 는 관절 차가 몇 ° 라 바로 간다.</param>
     public static async Task<List<string>> ReturnToBaseAsync(
-        CobotService cobot, SequenceContext ctx, ILogger logger, CancellationToken ct, WallRetractOptions? retract = null)
+        CobotService cobot, SequenceContext ctx, ILogger logger, CancellationToken ct, WallRetractOptions? retract = null,
+        bool stopAtReady = false)
     {
         var done = new List<string>();
         var cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
@@ -518,6 +522,12 @@ internal static class SequenceEntry
         }
 
         if (await ReturnViaReadyAsync(cobot, ctx, logger, ct)) done.Add("작업 준비 위치 경유");
+        if (stopAtReady && IsAt(await cobot.Rpc.GetActualJointPosAsync(ct: ct), ctx, "ready"))
+        {
+            ApproachPathMemory.Clear(); ReturnWallMemory.Clear();
+            logger.LogInformation("기준 자세 복귀: 작업 준비 위치에서 멈춤(홈 위치 경유 생략) — {Route}", string.Join(" → ", done));
+            return done;
+        }
         if (await EnsureCobotAtHomeAsync(cobot, ctx, ct)) done.Add("홈 복귀");
         ApproachPathMemory.Clear(); ReturnWallMemory.Clear();
         return done;
