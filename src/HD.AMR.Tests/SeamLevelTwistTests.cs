@@ -156,6 +156,19 @@ public class SeamLevelTwistTests
         Assert.Equal(WeldProgressAxis.Horizontal, WeldSequenceSupport.GetProgressAxis(c));   // 평소엔 종전대로 가로 고정
     }
 
+    // 실기 2026-12-01 SM 맨 위 가로 줄(용접선 BASE z 1436): 정렬하면 depth 센터 이동이 위로 ~203mm → 처음부터 정렬 생략.
+    [Theory]
+    [InlineData(1435.5, 203.0, true)]    // 맨 위 가로 줄, 카메라 아래
+    [InlineData(1435.5, 5.0, false)]     // 높아도 이동이 옆이면 정렬
+    [InlineData(1435.5, -203.0, false)]  // 이동이 아래면 정렬
+    [InlineData(536.0, 203.0, false)]    // 낮은 줄은 위로 가도 여유가 있다
+    public void LevelSkip_HighSeamWithUpwardShift(double seamZ, double up, bool skip)
+        => Assert.Equal(skip, CobotInspectionMoveStep.LevelSkipDecision(seamZ, up, CobotInspectionMoveStep.DefaultLevelSkipAboveMm) is not null);
+
+    [Fact]
+    public void LevelSkip_DisabledWhenLimitNotPositive()
+        => Assert.Null(CobotInspectionMoveStep.LevelSkipDecision(1435.5, 203, 0));
+
     [Fact]
     public void SeamBaseTransform_ExposesSeamDirectionInBase()
     {

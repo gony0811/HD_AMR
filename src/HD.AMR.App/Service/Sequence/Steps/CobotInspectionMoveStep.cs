@@ -563,6 +563,40 @@ public class CobotInspectionMoveStep : ISequenceStep
     /// depth 영상에서 가로선(영상 X 축)으로 보이게 한다. 끄면 종전처럼 J6 180° 비틀림만 맞춘다.</summary>
     public const string LevelSeamInImageKey = "inspection.levelSeamInImage";
 
+    /// <summary>
+    /// 이 높이(BASE z, 용접선 점) 이상에서 가로 정렬이 depth 센터 평행이동을 위로 보내면 정렬하지 않는다 [mm] 파라미터 키.
+    /// 비우면 <see cref="DefaultLevelSkipAboveMm"/>(BASE 927mm 기준 바닥 ≈ 2.13m). 0 이하면 이 판정을 끈다.
+    /// </summary>
+    public const string LevelSkipAboveKey = "inspection.levelSeamSkipAboveMm";
+    public const double DefaultLevelSkipAboveMm = 1200.0;
+
+    /// <summary>depth 센터 평행이동의 BASE 연직 성분이 이보다 크면 '위로 간다'고 본다 [mm].</summary>
+    internal const double LevelSkipUpwardMm = 100.0;
+
+    /// <summary>
+    /// 정렬 자세 <paramref name="leveledPose"/> 에서 depth 센터 평행이동이 위로(BASE +Z &gt; <see cref="LevelSkipUpwardMm"/>) 가고
+    /// 용접선이 <see cref="LevelSkipAboveKey"/> 이상이면 정렬을 생략할 사유, 아니면 null.
+    /// </summary>
+    private async Task<string?> SkipLevelForHighSeamAsync(double[] leveledPose, SeamApproachResult seam)
+    {
+        double limit;
+        try { limit = await _param.GetDoubleAsync(LevelSkipAboveKey) ?? DefaultLevelSkipAboveMm; }
+        catch { limit = DefaultLevelSkipAboveMm; }
+        if (!(limit > 0)) return null;
+        var seamZ = (seam.SeamPointBase ?? seam.Base) is { Length: >= 3 } sp ? sp[2] : double.NaN;
+        if (!(seamZ >= limit)) return null;
+        var (shift, _, _, _, err) = await DepthCamCenterShiftStep.ComputeShiftAsync(_param, _logger);
+        if (err is not null || shift is null) return null;
+        var up = SeamCorridor.ShiftInBase(leveledPose, shift)[2];
+        return LevelSkipDecision(seamZ, up, limit);
+    }
+
+    /// <summary>순수 판정 — 용접선 높이 <paramref name="seamZ"/>, 정렬 시 depth 센터 이동의 연직 성분 <paramref name="shiftUpMm"/>.</summary>
+    internal static string? LevelSkipDecision(double seamZ, double shiftUpMm, double limitMm)
+        => limitMm > 0 && seamZ >= limitMm && shiftUpMm > LevelSkipUpwardMm
+            ? $"높은 용접선(BASE z {seamZ:0} ≥ {limitMm:0}mm)에서 정렬하면 depth 센터 이동이 위로 {shiftUpMm:0}mm"
+            : null;
+
     /// <summary>② 가로 정렬로 돌린 광축 둘레 각 [도](double) — 되돌릴 때(<see cref="UnlevelSeamAsync"/>) 쓴다.</summary>
     public const string LevelTwistBagKey = "seam.levelTwistDeg";
 
@@ -796,6 +830,19 @@ public class CobotInspectionMoveStep : ISequenceStep
         }
 
         var (pose, joints) = solved[pick.TwistDeg];
+
+        // 높은 용접선에서 정렬하면 depth 카메라가 검사캠 아래로 가 depth 센터 평행이동이 위로 ~200mm 가 된다 — 그 위에서 Bead
+        // 센터링(위로 50~60mm)까지 가면 컨트롤러 작업영역(TCP z ≈ 1640mm 이상 rc=112, 실기 2026-12-01 03:17·04:37 1638.6 성공,
+        // 04:20 1662·03:18·04:37 1697 거부)을 넘는다. 정렬하지 않으면 그 이동이 용접선을 따라 옆으로 가서 검사된다(같은 날 H02·H03,
+        // C08-1·2 완료). 그래서 이 경우는 처음부터 정렬하지 않고 세로 진행축으로 간다.
+        if (await SkipLevelForHighSeamAsync(pose, seam) is { } skipWhy)
+        {
+            context.SeamLeveledInImage = false;
+            context.Bag[LevelSkippedForReachBagKey] = true;
+            _logger.LogInformation("[Cobot 검사위치 이동] 용접선 가로 정렬 생략 — {Why}. 이 실행은 세로 진행축(J6 {J6:0.0}° 유지)", skipWhy, curJ[5]);
+            return $" 용접선 가로 정렬 생략({skipWhy}, 세로 진행축).";
+        }
+
         var rc = await _cobot.Rpc.MoveJAsync(joints, pose, tool: context.Tool, user: 0, vel: context.Velocity, ct: ct);
         if (rc != 0)
         {
