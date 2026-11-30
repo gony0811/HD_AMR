@@ -126,6 +126,12 @@ public sealed class FlatReachOptions
 
     /// <summary>도달성 판정을 시도할 최대 후보 수 — 후보 1개당 IK 6자세(각 config 0–7)라 RPC 가 많다.</summary>
     public int MaxChecks { get; init; } = 8;
+
+    /// <summary>
+    /// 위치 제한 — 후보의 카메라 이동 위치·레이저 이동 위치(BASE pose)를 받아 허용 밖이면 사유, 안이면 null.
+    /// 시퀀스 ④·묶음 점2 가 용접선 범위(<see cref="Sequence.Steps.SeamCorridor"/>)를 넣는다. null = 제한 없음.
+    /// </summary>
+    public Func<double[], string, string?>? PositionGuard { get; init; }
 }
 
 /// <summary>
@@ -816,11 +822,14 @@ public class FlatSurfaceCenteringService
         var tried = new List<string>();
         int checks = Math.Min(order.Count, Math.Max(1, reach.MaxChecks));
         // 통과 자리는 MaxChecks 안에서 모두 보고, 남은 예산으로 미통과 자리를 본다.
+        // 위치 제한(용접선 범위)으로 떨어진 후보는 IK 를 부르지 않으므로 예산에서 빼고 다음 후보를 더 본다.
         for (var k = 0; k < checks; k++)
         {
             ct.ThrowIfCancellationRequested();
             var (_, c, e) = order[k];
             var reason = await CheckReachAsync(c, anchor!, joints0!, reach, limits, usePosture, ct);
+            if (reason is not null && reach.PositionGuard is not null && IsGuardReason(c, anchor!, reach))
+                checks = Math.Min(order.Count, checks + 1);
             var line = $"후보 {k + 1} {c.Label} σ {c.Cell.SigmaMm:0.00} · 잔차 {c.Cell.ResidualMm:0.00} · " +
                        $"이동 {c.DistanceMm:0}mm · 점수 {c.Score:0.00}{FpText(e)} → {(reason is null ? "도달 가능" : $"불가: {reason}")}";
             Report(progress, line);
@@ -854,14 +863,31 @@ public class FlatSurfaceCenteringService
 
     /// <summary>후보 하나의 도달성 — 셀 이동 → 레이저 보정 → 틸트 여유(툴 Rx/Ry ±) 순으로 IK 를 이어 풀며
     /// 자세 한계를 본다. 가능하면 null, 불가면 사유.</summary>
-    private async Task<string?> CheckReachAsync(FlatCandidate c, double[] anchor, double[] joints0,
-        FlatReachOptions r, PostureLimits limits, bool usePosture, CancellationToken ct)
+    /// <summary>이 후보가 위치 제한(<see cref="FlatReachOptions.PositionGuard"/>)에 걸리는지 — IK 없이 판정.</summary>
+    private static bool IsGuardReason(FlatCandidate c, double[] anchor, FlatReachOptions r)
+    {
+        var (pCam, pLaser) = CandidatePoses(c, anchor, r);
+        return r.PositionGuard!(pCam, "") is not null || r.PositionGuard!(pLaser, "") is not null;
+    }
+
+    /// <summary>후보로 갈 때의 카메라 이동 위치·레이저 이동 위치(BASE pose).</summary>
+    private static (double[] Cam, double[] Laser) CandidatePoses(FlatCandidate c, double[] anchor, FlatReachOptions r)
     {
         var camOffset = new double[6];
         ApplyAxis(camOffset, r.ImageXAxis, c.DxMm);
         ApplyAxis(camOffset, r.ImageYAxis, c.DyMm);
         var pCam = FrameMath.FromFrame(camOffset, anchor);
-        var pLaser = FrameMath.FromFrame(new[] { 0.0, r.CameraToLaserShiftYmm, 0, 0, 0, 0 }, pCam);
+        return (pCam, FrameMath.FromFrame(new[] { 0.0, r.CameraToLaserShiftYmm, 0, 0, 0, 0 }, pCam));
+    }
+
+    private async Task<string?> CheckReachAsync(FlatCandidate c, double[] anchor, double[] joints0,
+        FlatReachOptions r, PostureLimits limits, bool usePosture, CancellationToken ct)
+    {
+        var (pCam, pLaser) = CandidatePoses(c, anchor, r);
+
+        // 위치 제한(용접선 범위)은 IK 보다 먼저 — RPC 없이 판정된다.
+        if (r.PositionGuard?.Invoke(pCam, "카메라 이동") is { } camOut) return camOut;
+        if (r.PositionGuard?.Invoke(pLaser, "레이저 이동") is { } laserOut) return laserOut;
 
         var jCam = await SolveAsync(pCam, joints0);
         if (jCam is null) return "카메라 이동 위치 IK 해 없음";

@@ -144,6 +144,11 @@ public class PeakCenteringStep : ISequenceStep
             "Peak{Id} 센터링: 진행축={Prog}({Src}), 툴{Axis} {Off:+0.0;-0.0}mm (측정 {Meas:+0.0;-0.0}mm)",
             _peakId, progressAxis, axisSrc, FlatSurfaceCenteringService.AxisName(toolAxis), clamped, initialOffsetMm);
 
+        // 용접선 범위 — 찾은 Peak 가 용접선 끝 너머(옆 면 쪽)면 그쪽으로 가지 않는다.
+        var corridor = await SeamCorridor.ResolveAsync(context, _param);
+        if (corridor?.CheckToolOffset(anchor, offset, $"Peak{_peakId} 센터링") is { } peakOut)
+            return StepResult.Fail(peakOut + " — 움직이지 않습니다. 다른 Peak(옆 마루)를 잡았거나 정차 위치가 어긋났을 수 있습니다.");
+
         var rc = await _cobot.Rpc.MoveByToolOffsetAsync(anchor, user: 0, offset,
             tool: context.Tool, vel: context.Velocity, ct: ct);
         if (rc != 0)
@@ -205,6 +210,11 @@ public class PeakCenteringStep : ISequenceStep
             var corrOffset = new double[6];
             FlatSurfaceCenteringService.ApplyAxis(corrOffset, toolAxis, corr);
             var here = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+            if (corridor?.CheckToolOffset(here, corrOffset, $"Peak{_peakId} 잔차 보정") is { } corrOut)
+            {
+                residualWarn = $"{corrOut} — 잔차 보정 생략, 잔차 {residualMm:+0.0;-0.0}mm 로 진행";
+                break;
+            }
             _logger.LogInformation("Peak{Id} 잔차 보정 {N}회차: 툴{Axis} {Off:+0.0;-0.0}mm (잔차 {Res:+0.0;-0.0}mm)",
                 _peakId, corrections + 1, FlatSurfaceCenteringService.AxisName(toolAxis), corr, residualMm);
             var rcCorr = await _cobot.Rpc.MoveByToolOffsetAsync(here, user: 0, corrOffset,

@@ -257,6 +257,9 @@ public class BeadCenteringStep : ISequenceStep
             "Bead{Id} 센터링: 진행축={Prog}, cross 툴{Axis} {Off:+0.0;-0.0}mm (측정 d={Meas:+0.0;-0.0}mm)",
             _peakId, progressAxis, FlatSurfaceCenteringService.AxisName(toolAxis), crossMove, initialDMm);
 
+        if ((await SeamCorridor.ResolveAsync(context, _param))?.CheckToolOffset(anchor, offset, $"Bead{_peakId} 센터링") is { } beadOut)
+            return StepResult.Fail(beadOut + " — 움직이지 않습니다.");
+
         var rc = await _cobot.Rpc.MoveByToolOffsetAsync(anchor, user: 0, offset,
             tool: context.Tool, vel: context.Velocity, ct: ct);
         if (rc != 0)
@@ -454,6 +457,8 @@ public class BeadCenteringStep : ISequenceStep
                 var (progToolAxis, _) = await WeldSequenceSupport.GetProgressToolAxisAsync(_param, progressAxis);
                 FlatSurfaceCenteringService.ApplyAxis(offset, progToolAxis, progressMm);
             }
+            if ((await SeamCorridor.ResolveAsync(context, _param))?.CheckToolOffset(anchor, offset, $"Bead{_peakId} 재센터링") is { } jogOut)
+                return StepResult.Fail(jogOut + $" — 움직이지 않습니다.{assist.Note}");
             var rc = await _cobot.Rpc.MoveByToolOffsetAsync(anchor, user: 0, offset,
                 tool: context.Tool, vel: context.Velocity, ct: ct);
             if (rc != 0)

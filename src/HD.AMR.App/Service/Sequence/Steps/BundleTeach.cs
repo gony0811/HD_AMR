@@ -189,6 +189,11 @@ public static class BundleTeach
                 seamDir[0], seamDir[1], seamDir[2]);
         }
 
+        // 용접선 범위 — 피치 이동 목표(툴축 기준; 면 평행 이동도 용접선 방향 성분은 같다)가 용접선 끝을 넘으면 움직이지 않는다.
+        var corridor = await SeamCorridor.ResolveAsync(context, param);
+        if (corridor?.CheckToolOffset(anchor, offset, "피치 이동") is { } pitchOut)
+            return StepResult.Fail(pitchOut + " — 움직이지 않습니다.");
+
         int rc;
         var wallNote = "";
         double[]? wallOut = null;

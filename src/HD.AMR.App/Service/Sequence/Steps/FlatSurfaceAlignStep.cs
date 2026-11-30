@@ -193,6 +193,16 @@ public class FlatSurfaceAlignStep : ISequenceStep
         var postureLimits = await _limits.GetAsync();
         var tiltMargin = await _param.GetDoubleAsync(FlatReachOptions.TiltMarginKey) ?? FlatReachOptions.DefaultTiltMarginDeg;
 
+        // 용접선 범위 — 평탄 자리 후보와 레이저 중심 보정 이동이 용접선 시작~끝 밖(옆 면 쪽)으로 나가지 않게 한다.
+        var corridor = await SeamCorridor.ResolveAsync(context, _param);
+        if (corridor is not null)
+            _logger.LogInformation(
+                "[평탄면 센터링 (레이저 정렬)] 용접선 범위 제한: 용접선 방향 {Min:+0;-0}~{Max:+0;-0}mm (용접선 {Len:0}mm, 기준 {Basis}), 현재 {Cur:+0;-0}mm",
+                corridor.MinMm, corridor.MaxMm, corridor.LengthMm, corridor.Basis,
+                corridor.AlongMm(await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct)));
+        else
+            _logger.LogInformation("[평탄면 센터링 (레이저 정렬)] 용접선 범위 제한 없음 (꺼짐 또는 용접선 방향·길이 정보 없음)");
+
         // 재시도 기준 자세 — Phase C 가 실패하면 여기로 돌아와 같은 화면에서 실패 자리를 빼고 다시 고른다.
         var startPose = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
         var excluded = new List<(double U, double V)>();
@@ -235,6 +245,7 @@ public class FlatSurfaceAlignStep : ISequenceStep
                     CameraToLaserShiftYmm = shiftY,
                     TiltMarginDeg = tiltMargin,
                     Tool = context.Tool,
+                    PositionGuard = corridor is null ? null : (p, what) => corridor.Check(p, what),
                 },
                 Footprint = new FlatFootprintContext
                 {
@@ -267,6 +278,8 @@ public class FlatSurfaceAlignStep : ISequenceStep
             context.Progress?.Invoke($"레이저 중심 보정 횡이동: 툴 Y {shiftY:+0.#;-0.#}mm");
             var shiftAnchor = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
             var shiftOffset = new[] { 0.0, shiftY, 0.0, 0.0, 0.0, 0.0 };
+            if (corridor?.CheckToolOffset(shiftAnchor, shiftOffset, "레이저 중심 보정 이동") is { } shiftOut)
+                return FailStage(shiftOut + " — 움직이지 않습니다.");
             var shift = await _centering.MoveToolOffsetAsync(shiftAnchor, shiftOffset, context.Tool, context.Velocity,
                 joint: true, ct, jointVelScale);
             if (!shift.Ok)
@@ -306,6 +319,8 @@ public class FlatSurfaceAlignStep : ISequenceStep
                 _monitor.SetCenteredFrame(_camera.LatestDepth);
 
                 var anchor = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, token);
+                if (corridor?.CheckToolOffset(anchor, new[] { 0.0, shiftY, 0.0, 0.0, 0.0, 0.0 }, "레이저 중심 보정 이동") is { } toLaserOut)
+                    return (toLaserOut + " — 움직이지 않습니다.", true);
                 var toLaser = await _centering.MoveToolOffsetAsync(anchor, new[] { 0.0, shiftY, 0.0, 0.0, 0.0, 0.0 },
                     context.Tool, context.Velocity, joint: true, token, jointVelScale);
                 if (!toLaser.Ok) return ($"레이저 중심 보정 이동 실패 {toLaser.Describe()}", true);
