@@ -204,6 +204,10 @@ public class ParameterService
             (Sequence.Steps.LaserWdStability.MaxAmplitudeKey,
                 Sequence.Steps.LaserWdStability.DefaultMaxAmplitudeMm.ToString(CultureInfo.InvariantCulture),
                 "④⁺ 레이저 WD 진동 폴백 진폭 한도(±mm) — 최근 2초 흔들림의 반폭이 이보다 크면 폴백하지 않는다. 0.3~5 밖이거나 비면 2."),
+            (Sequence.Steps.LaserWdStability.AverageKey,
+                Sequence.Steps.LaserWdStability.DefaultAverageSec.ToString(CultureInfo.InvariantCulture),
+                "④⁺ 레이저 WD 구간 평균(초) — 안정 판정 뒤 이만큼 더 재서 평균을 측정값으로 쓴다. 주기 3~4초의 느린 흔들림(±1mm)이 " +
+                "측정값에 실리지 않게 한다. 측정마다 이만큼 시간이 늘어난다. 0 이면 종전(판정 순간 3샘플 평균). 0~10 밖이거나 비면 3."),
             (Sequence.Steps.CobotInspectionMoveStep.MaxEntryJointTravelKey,
                 Sequence.Steps.CobotInspectionMoveStep.DefaultMaxEntryJointTravelDeg.ToString(CultureInfo.InvariantCulture),
                 "진입 관절 이동 한계(도) — 출발 자세 → 진입 해의 관절별(J1~J5) 최대 이동. 넘으면 가지 전환으로 보고 그 진입점·용접선을 쓰지 않는다 " +

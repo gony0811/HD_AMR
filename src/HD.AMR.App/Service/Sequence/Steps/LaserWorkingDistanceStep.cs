@@ -491,6 +491,35 @@ public class LaserWorkingDistanceStep : ISequenceStep
     }
 
     /// <summary>
+    /// 안정 판정 뒤 <paramref name="averageSec"/> 동안 더 재서 평균을 돌려준다(<see cref="LaserWdStability"/> 구간 평균).
+    /// 0 이하이거나 유효 샘플이 너무 적으면 <paramref name="quickZ"/>(판정 순간값)를 그대로 쓴다.
+    /// </summary>
+    private async Task<double> AverageAfterSettleAsync(double quickZ, double averageSec, CancellationToken ct)
+    {
+        if (averageSec <= 0) return quickZ;
+        var vals = new List<double>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.Elapsed.TotalSeconds < averageSec)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (p, _, _, _) = _laser.GetWorkingDistancePose();
+            if (p.Valid) vals.Add(p.Z);
+            await Task.Delay(PollMs, ct);
+        }
+        if (vals.Count < LaserWdStability.AverageMinSamples)
+        {
+            _logger.LogWarning("[레이저 WD 거리 조정] 구간 평균 유효 샘플 {N}개 < {Min} — 판정 순간값 z={Z:0.##}mm 사용",
+                vals.Count, LaserWdStability.AverageMinSamples, quickZ);
+            return quickZ;
+        }
+        var mean = vals.Average();
+        _logger.LogInformation(
+            "[레이저 WD 거리 조정] 구간 평균: z={Z:0.##}mm ({Sec:0.#}s {N}샘플, 폭 {Band:0.##}mm, 판정 순간값 {Q:0.##}mm 와 {D:+0.##;-0.##}mm)",
+            mean, averageSec, vals.Count, vals.Max() - vals.Min(), quickZ, mean - quickZ);
+        return mean;
+    }
+
+    /// <summary>
     /// 레이저 3점 평면 pose 의 Z 가 <b>안정될 때까지</b> 폴링해 안정 윈도우 평균(mm)을 반환한다.
     /// 최근 <see cref="LaserWdStability.StableWindow"/>개 연속 유효 샘플의 폭이 설정 폭(<see cref="LaserWdStability.BandKey"/>,
     /// 기본 0.3mm) 미만이면 안정. 무효 샘플이 나오면 윈도우를 리셋하고 계속 폴링, 대기 한도(<see cref="LaserWdStability.TimeoutKey"/>,
@@ -534,7 +563,7 @@ public class LaserWorkingDistanceStep : ISequenceStep
                     var note = DescribeExcluded(excluded);
                     if (note is not null)
                         _logger.LogWarning("[레이저 WD 거리 조정] {Note}", note);
-                    return (z, null);
+                    return (await AverageAfterSettleAsync(z, cfg.AverageSec, ct), null);
                 }
 
                 // 진동 폴백 — 기본 판정이 한동안 안 되면, 흔들리기만 하고 흐르지 않는 구간의 중앙값을 쓴다.
@@ -546,7 +575,7 @@ public class LaserWorkingDistanceStep : ISequenceStep
                         _logger.LogWarning(
                             "[레이저 WD 거리 조정] 진동으로 {Band}mm 폭 안정화가 안 돼 최근 구간 중앙값 사용: z={Z:0.##}mm ({Why}, {Elapsed}ms, 샘플 {N}개)",
                             cfg.BandMm, zf, why, sw.ElapsedMilliseconds, samples);
-                        return (zf, null);
+                        return (await AverageAfterSettleAsync(zf, cfg.AverageSec, ct), null);
                     }
                     lastFallbackWhy = why;
                 }

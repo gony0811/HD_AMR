@@ -29,6 +29,15 @@ public class LaserWdStabilityTests
         Assert.Equal(3, ok.FallbackMaxAmplitudeMm);
     }
 
+    [Theory]
+    [InlineData(null, 3.0)]
+    [InlineData(0.0, 0.0)]     // 0 = 종전(구간 평균 끔)
+    [InlineData(5.0, 5.0)]
+    [InlineData(-1.0, 3.0)]
+    [InlineData(11.0, 3.0)]
+    public void Resolve_AverageSec(double? raw, double expected)
+        => Assert.Equal(expected, LaserWdStability.Resolve(null, null, null, null, raw).AverageSec);
+
     [Fact]
     public void FieldVibration_FallsBackToMedian()
     {

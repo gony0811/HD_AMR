@@ -4,10 +4,11 @@ namespace HD.AMR.App.Service.Sequence.Steps;
 
 /// <summary>④⁺ 레이저 WD 측정 안정화 설정 — DB 파라미터에서 읽고, 비거나 범위 밖이면 기본값.</summary>
 public sealed record LaserWdStabilitySettings(
-    double BandMm, int TimeoutMs, bool VibrationFallback, double FallbackMaxAmplitudeMm)
+    double BandMm, int TimeoutMs, bool VibrationFallback, double FallbackMaxAmplitudeMm, double AverageSec)
 {
     public static readonly LaserWdStabilitySettings Default =
-        new(LaserWdStability.DefaultBandMm, (int)(LaserWdStability.DefaultTimeoutSec * 1000), true, LaserWdStability.DefaultMaxAmplitudeMm);
+        new(LaserWdStability.DefaultBandMm, (int)(LaserWdStability.DefaultTimeoutSec * 1000), true,
+            LaserWdStability.DefaultMaxAmplitudeMm, LaserWdStability.DefaultAverageSec);
 }
 
 /// <summary>
@@ -18,6 +19,10 @@ public sealed record LaserWdStabilitySettings(
 /// 그럴 때 일정 시간(<see cref="FallbackAfterMs"/>) 뒤부터 최근 <see cref="FallbackWindowSec"/>s 구간이 <b>흐르지 않고(추세 없음)</b>
 /// 진폭이 한도 안이면 그 구간의 <b>중앙값</b>을 쓴다. 대칭으로 흔들리는 값의 중앙값은 3샘플 평균보다 실제 거리에 가깝다.
 /// 한쪽으로 흐르면(로봇이 아직 움직이는 중·센서 필터 수렴 중) 폴백하지 않는다.</para>
+/// <para>구간 평균(2026-11-30): 위 판정(또는 폴백)이 '움직임이 끝났다'를 확인한 뒤, <see cref="LaserWdStabilitySettings.AverageSec"/>
+/// 동안 더 재서 그 평균을 측정값으로 쓴다. 주기 3~4s·±1mm 의 느린 흔들림은 0.45s(3샘플)로는 평평해 보여 판정을 통과하고,
+/// 그 순간값이 측정값이 돼 보정 이동이 흔들림을 따라 왔다 갔다 했다(실기 2026-11-30 11:17 L3-R02C09 H01:
+/// −1.94mm 보정에 측정 +4.09mm, +2.15mm 보정에 −3.17mm → 잔차 −1.02mm 로 실패). 0 이면 종전(3샘플 평균).</para>
 /// </summary>
 public static class LaserWdStability
 {
@@ -25,10 +30,15 @@ public static class LaserWdStability
     public const string TimeoutKey = "Sequence.Laser.Wd.StabilizeTimeoutSec";
     public const string FallbackKey = "Sequence.Laser.Wd.VibrationFallback";
     public const string MaxAmplitudeKey = "Sequence.Laser.Wd.FallbackMaxAmplitudeMm";
+    public const string AverageKey = "Sequence.Laser.Wd.AverageSec";
 
     public const double DefaultBandMm = 0.3, MinBandMm = 0.05, MaxBandMm = 2.0;
     public const double DefaultTimeoutSec = 8, MinTimeoutSec = 2, MaxTimeoutSec = 30;
     public const double DefaultMaxAmplitudeMm = 2.0, MinMaxAmplitudeMm = 0.3, MaxMaxAmplitudeMm = 5.0;
+    public const double DefaultAverageSec = 3.0, MinAverageSec = 0, MaxAverageSec = 10;
+
+    /// <summary>구간 평균이 이보다 적은 유효 샘플로 끝나면 평균을 믿지 않고 판정 순간값을 쓴다.</summary>
+    public const int AverageMinSamples = 5;
 
     /// <summary>안정 판정 윈도우 — 최근 연속 유효 샘플 수.</summary>
     public const int StableWindow = 3;
@@ -43,7 +53,8 @@ public static class LaserWdStability
     /// <summary>폴백 추세 한도 — 앞·뒤 절반 평균 차이가 max(이 값, 진폭 × <see cref="TrendAmplitudeRatio"/>) 이하여야 '흐르지 않음'.</summary>
     public const double MinTrendMm = 0.5, TrendAmplitudeRatio = 0.35;
 
-    public static LaserWdStabilitySettings Resolve(double? bandMm, double? timeoutSec, bool? fallback, double? maxAmplitudeMm)
+    public static LaserWdStabilitySettings Resolve(double? bandMm, double? timeoutSec, bool? fallback, double? maxAmplitudeMm,
+        double? averageSec = null)
     {
         static double Pick(double? v, double lo, double hi, double def)
             => v is { } x && double.IsFinite(x) && x >= lo && x <= hi ? x : def;
@@ -51,7 +62,8 @@ public static class LaserWdStability
             Pick(bandMm, MinBandMm, MaxBandMm, DefaultBandMm),
             (int)Math.Round(Pick(timeoutSec, MinTimeoutSec, MaxTimeoutSec, DefaultTimeoutSec) * 1000),
             fallback ?? true,
-            Pick(maxAmplitudeMm, MinMaxAmplitudeMm, MaxMaxAmplitudeMm, DefaultMaxAmplitudeMm));
+            Pick(maxAmplitudeMm, MinMaxAmplitudeMm, MaxMaxAmplitudeMm, DefaultMaxAmplitudeMm),
+            Pick(averageSec, MinAverageSec, MaxAverageSec, DefaultAverageSec));
     }
 
     /// <summary>DB 에서 읽는다. 실패하면 기본값.</summary>
@@ -60,7 +72,8 @@ public static class LaserWdStability
         try
         {
             return Resolve(await param.GetDoubleAsync(BandKey), await param.GetDoubleAsync(TimeoutKey),
-                await param.GetBoolAsync(FallbackKey), await param.GetDoubleAsync(MaxAmplitudeKey));
+                await param.GetBoolAsync(FallbackKey), await param.GetDoubleAsync(MaxAmplitudeKey),
+                await param.GetDoubleAsync(AverageKey));
         }
         catch
         {
