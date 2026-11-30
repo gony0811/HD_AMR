@@ -22,8 +22,8 @@ namespace HD.AMR.App.Service.Sequence.Steps;
 ///     미티칭이면 홈에서 툴 Z −300mm 오프셋을 자동 계산해 사용한다.
 ///  ④ <b>자세 모드</b> — 천장(T)·상부 챔퍼(PU/SU)는 "홈 위치_2"(검사 준비 슬롯 경유) 또는 홈 위치(작업 준비 경유) 어느 쪽에서도
 ///     진입한다(2026-11-25 운영안 — 지금 있는 모드 그대로 시작). 바닥·하부 챔퍼(B/PL/SL)는 "홈 위치_3"(티칭돼 있을 때),
-///     그 외 면은 홈 모드에서만 진입한다. 모드 전환은 운영자 수동 전용이라 모드가 맞지 않으면 움직이지 않고
-///     실패한다(<see cref="ModeMismatch"/>).
+///     그 외 면은 홈 모드에서만 진입한다. 홈 위치 ↔ 홈 위치_3·_4 는 작업 준비 위치 경유로 자동 전환하고(2026-12-01,
+///     <see cref="AutoSwitchBlocker"/>), 홈 위치_2 가 걸리는 전환은 운영자 수동 전용이라 움직이지 않고 실패한다(<see cref="ModeMismatch"/>).
 ///
 /// 부르는 곳은 ② <see cref="CobotInspectionMoveStep"/>(LINE/CROSS)이다. 같은 anchor 그룹의 연속 task 는
 /// 직전 종료 자세가 그대로면 ②가 이 진입 준비를 건너뛰고 면을 따라 다음 시작점으로 바로 간다(액션 사이 복귀 금지).
@@ -111,8 +111,8 @@ internal static class SequenceEntry
     /// 자동 운전에서는 하지 않고 운영자가 Teaching 에서 수동으로만 한다(2026-10-29 운영안).</summary>
     internal const string Home2Key = "home2";
 
-    /// <summary>바닥·하부 챔퍼(B/PL/SL) 자세 모드의 기준 자세 키(2026-11-17 리프트 탈거 후 운영안). 홈 위치_2 처럼
-    /// 자동 운전은 이 모드로 바꾸지 않고, 운영자가 Teaching 에서 '이동'으로 옮겨 둔다.</summary>
+    /// <summary>바닥·하부 챔퍼(B/PL/SL) 자세 모드의 기준 자세 키(2026-11-17 리프트 탈거 후 운영안). 2026-12-01 부터 진입 준비가
+    /// 홈 위치 ↔ 홈 위치_3·_4 를 작업 준비 위치 경유로 자동 전환한다(<see cref="AutoSwitchBlocker"/>) — 그 전에는 운영자가 수동으로 옮겼다.</summary>
     internal const string Home3Key = "home3";
 
     /// <summary>바닥(B) 전용 자세 모드의 기준 자세 키(2026-11-17) — 티칭돼 있으면 B 는 홈 위치_4, PL·SL 은 홈 위치_3 을 쓴다.
@@ -291,8 +291,57 @@ internal static class SequenceEntry
                $"현재 {BaseNameOf(mode)} 자세입니다. Teaching에서 {BaseNameOf(need)} '이동'{via}으로 전환한 뒤 재시도하세요.";
     }
 
-    /// <summary>활성 좌표계 정규화 + 자세 모드 확인 + 진입 경유점 이동. 모드가 작업 면과 맞지 않으면 움직이지 않고
-    /// 실패를 돌려준다. 성공 시 결과 메시지에 붙일 주석을 돌려준다.
+    /// <summary>자동 자세 전환을 허용하는 기준 자세 ↔ 작업 준비 위치(ready) 최대 관절 차 [도]. 현장(2026-12-01) 홈 위치_3 은
+    /// ready 와 최대 4.0°, 홈 위치_4 는 9.5° 차이 — 그 사이 MoveJ 는 접힌 자세 안에서 몇 ° 움직일 뿐이다.</summary>
+    internal const double ModeSwitchMaxDeg = 20.0;
+
+    /// <summary>
+    /// 자세 모드를 자동으로 바꿀 수 없는 사유(바꿀 수 있으면 null). 홈 위치 ↔ 홈 위치_3 ↔ 홈 위치_4 는 모두 작업 준비 위치(ready)
+    /// 근처의 접힌 자세라 ready 를 거쳐 몇 ° 만 움직이면 된다(Teaching '이동'과 같은 경로) — 그래서 SM(홈 위치) ↔ SL(홈 위치_3)
+    /// 처럼 면이 바뀔 때 자동으로 옮긴다(2026-12-01 운영안, 그 전에는 운영자가 Teaching 에서 수동으로 옮겼다).
+    /// 홈 위치_2(천장)는 홈 1.5·1.6 을 거쳐 팔을 크게 돌려야 해 종전대로 수동이다.
+    /// </summary>
+    internal static string? AutoSwitchBlocker(PoseMode from, PoseMode to, Func<string, double[]?> joints)
+    {
+        if (from == PoseMode.Home2 || to == PoseMode.Home2) return "홈 위치_2 전환은 홈 1.5·1.6 경유라 수동";
+        if (joints("ready") is not { } ready) return "작업 준비 위치(ready) 미티칭";
+        foreach (var m in new[] { from, to })
+        {
+            if (m == PoseMode.Home) continue;
+            if (joints(BaseKeyOf(m)) is not { } j) return $"{BaseNameOf(m)} 미티칭";
+            var d = JointDistance(ready, j);
+            if (d > ModeSwitchMaxDeg)
+                return $"{BaseNameOf(m)} ↔ 작업 준비 위치 관절 차 {d:0.0}° > {ModeSwitchMaxDeg:0}°";
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 자세 모드 자동 전환(<see cref="AutoSwitchBlocker"/> 가 허용한 경우만): 지금 모드의 기준 자세로 안전 복귀(벽 앞이면 벽면 후퇴 포함,
+    /// 홈 모드면 작업 준비 위치에서 멈춤 — 차체에 가장 가까운 홈 위치를 들르지 않는다) → 작업 준비 위치 → 새 모드의 기준 자세.
+    /// 새 모드가 홈이면 작업 준비 위치에서 끝난다(그대로 출발). 지나온 경로 설명을 돌려준다.
+    /// </summary>
+    private static async Task<string> SwitchModeAsync(
+        CobotService cobot, SequenceContext ctx, PoseMode from, PoseMode to, ILogger logger, CancellationToken ct)
+    {
+        logger.LogInformation("진입 준비: 자세 모드 자동 전환 {From} → {To} ({Wall} 면)", BaseNameOf(from), BaseNameOf(to), ctx.WallCode);
+        var route = new List<string>();
+        route.AddRange(await ReturnToBaseAsync(cobot, ctx, logger, ct, stopAtReady: true));
+        if (await MoveToReadyAsync(cobot, ctx, logger, ct)) route.Add("작업 준비 위치");
+        if (to != PoseMode.Home)
+        {
+            await MoveJToTaughtAsync(cobot, ctx, BaseKeyOf(to), BaseNameOf(to), ct);
+            route.Add(BaseNameOf(to));
+        }
+        var text = $"자세 모드 자동 전환 {BaseNameOf(from)} → {BaseNameOf(to)}" +
+                   (route.Count > 0 ? $"({string.Join(" → ", route)})" : "");
+        logger.LogInformation("진입 준비: {Text}", text);
+        return text;
+    }
+
+    /// <summary>활성 좌표계 정규화 + 자세 모드 확인 + 진입 경유점 이동. 모드가 작업 면과 맞지 않으면 홈 위치·_3·_4 사이는
+    /// 자동으로 전환하고(<see cref="SwitchModeAsync"/>), 홈 위치_2 가 걸리면 움직이지 않고 실패를 돌려준다.
+    /// 성공 시 결과 메시지에 붙일 주석을 돌려준다.
     /// · 홈 모드(일반 면): 이미 ready 면 그대로, 아니면 <see cref="ReturnToBaseAsync"/>(후퇴 → ready → 홈) → ready.
     /// · 홈 2 모드(T): <see cref="ReturnToBaseAsync"/>(후퇴 → 검사 준비 → 홈 2) → 해당 면 검사 준비(티칭돼 있을 때).</summary>
     public static async Task<(bool Ok, string Note)> PrepareAsync(
@@ -303,12 +352,21 @@ internal static class SequenceEntry
 
         var cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
         var mode = ResolveMode(cur, context);
+        string? switched = null;
         if (ModeMismatch(mode, context.WallCode, Home3Taught(context), Home4Taught(context)) is { } mismatch)
         {
-            logger.LogWarning("진입 준비 중단: {Msg}", mismatch);
-            return (false, mismatch);
+            var need = RequiredMode(context.WallCode, context);
+            if (AutoSwitchBlocker(mode, need, j => TaughtJoints(context, j)) is { } blocker)
+            {
+                logger.LogWarning("진입 준비 중단: {Msg} (자동 전환 불가: {Why})", mismatch, blocker);
+                return (false, mismatch);
+            }
+            switched = await SwitchModeAsync(cobot, context, mode, need, logger, ct);
+            mode = need;
+            cur = await cobot.Rpc.GetActualJointPosAsync(ct: ct);
         }
         RememberMode(mode);   // 이 모드로 검사를 시작한다 — 도중에 멈춰도 복귀는 이 모드의 기준 자세로
+        if (switched is not null) frames += $", {switched}";
         Volatile.Write(ref _lastEntryWall, context.WallCode);   // 면 정보 없는 복귀(주행 전 등)의 검사 준비 대체 경로용
 
         if (mode != PoseMode.Home)

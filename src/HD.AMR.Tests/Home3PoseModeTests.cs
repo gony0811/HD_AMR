@@ -6,7 +6,7 @@ using static HD.AMR.App.Service.Sequence.Steps.SequenceEntry;
 namespace HD.AMR.Tests;
 
 /// <summary>홈 위치_3 자세 모드(2026-11-17 리프트 탈거 후) — 바닥·하부 챔퍼(B/PL/SL)는 홈 위치_3 에서 출발·복귀한다.
-/// 홈 위치_2 와 같이 자동 운전은 모드를 바꾸지 않는다.</summary>
+/// 홈 위치 ↔ 홈 위치_3·_4 는 진입 준비가 작업 준비 위치 경유로 자동 전환한다(2026-12-01), 홈 위치_2 는 수동.</summary>
 public class Home3PoseModeTests
 {
     private static TeachingPosition Taught(string key, params double[] j) => new()
@@ -134,6 +134,41 @@ public class Home3PoseModeTests
         Assert.Equal("home4", key);
         Assert.Equal("홈 위치_4", name);
         Assert.True(ValidateRoute(Ctx("B", Home, Home4)).IsValid);
+    }
+
+    // 2026-12-01 — 홈 위치 ↔ 홈 위치_3·_4 자동 전환. 현장 티칭값(SHORT): ready 와 홈 3 최대 4.0°, 홈 4 9.5°(J6 +180.4 는 감아 같은 각).
+    private static readonly Dictionary<string, double[]> Field = new()
+    {
+        ["home"] = new[] { -0.53, -15.96, 135.82, -124.46, 89.87, -179.61 },
+        ["ready"] = new[] { -0.48, -20.15, 127.34, -107.39, 89.91, -179.61 },
+        ["home2"] = new[] { -0.41, -11.99, 121.97, -110.17, 89.97, 180.39 },
+        ["home3"] = new[] { -2.63, -16.70, 125.12, -107.99, 89.52, -179.71 },
+        ["home4"] = new[] { -0.40, -10.69, 120.99, -110.49, 89.99, 180.39 },
+    };
+
+    private static double[]? FieldJ(string k) => Field.TryGetValue(k, out var j) ? j : null;
+
+    [Theory]
+    [InlineData("Home", "Home3")]   // SM 다음 SL
+    [InlineData("Home3", "Home")]   // SL 다음 SM
+    [InlineData("Home3", "Home4")]
+    [InlineData("Home4", "Home")]
+    public void 자동_전환_허용_홈_홈3_홈4(string from, string to)
+        => Assert.Null(AutoSwitchBlocker(Enum.Parse<PoseMode>(from), Enum.Parse<PoseMode>(to), FieldJ));
+
+    [Theory]
+    [InlineData("Home", "Home2")]
+    [InlineData("Home2", "Home3")]
+    public void 홈2_전환은_수동(string from, string to)
+        => Assert.Contains("홈 위치_2", AutoSwitchBlocker(Enum.Parse<PoseMode>(from), Enum.Parse<PoseMode>(to), FieldJ));
+
+    [Fact]
+    public void ready_와_먼_기준_자세나_ready_미티칭이면_자동_전환_안_함()
+    {
+        var far = new Dictionary<string, double[]>(Field) { ["home3"] = new[] { -30.0, -16.7, 125, -108, 89.5, -179.7 } };
+        Assert.Contains("관절 차", AutoSwitchBlocker(PoseMode.Home, PoseMode.Home3, k => far.GetValueOrDefault(k)));
+        Assert.Contains("ready", AutoSwitchBlocker(PoseMode.Home, PoseMode.Home3, k => k == "ready" ? null : FieldJ(k)));
+        Assert.Contains("미티칭", AutoSwitchBlocker(PoseMode.Home, PoseMode.Home4, k => k == "home4" ? null : FieldJ(k)));
     }
 
     [Fact]

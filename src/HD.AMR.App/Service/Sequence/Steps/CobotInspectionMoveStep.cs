@@ -925,7 +925,7 @@ public class CobotInspectionMoveStep : ISequenceStep
             return transited;
 
         // ── 1단계: 작업 준비 위치(ready) — 홈 위치_2 모드(상부 면)는 홈 위치_2·검사 준비 ─────
-        // 자세 모드가 면과 맞지 않으면(수동 전환 필요) 움직이지 않고 실패한다.
+        // 자세 모드가 면과 맞지 않으면 홈 위치 ↔ 홈 위치_3·_4 는 자동 전환, 홈 위치_2 가 걸리면 움직이지 않고 실패한다.
         var (entryOk, entryNote) = await SequenceEntry.PrepareAsync(_cobot, context, _logger, ct);
         if (!entryOk)
             return StepResult.Fail(entryNote);
