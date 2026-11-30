@@ -1652,6 +1652,14 @@ public class CobotInspectionMoveStep : ISequenceStep
             Fmt(target), reference[5], seed[5], segments.Sum(s => s.Poses.Count));
 
         // ── 실행 ─────────────────────────────────────────────────────────
+        // 재시도해도 rc=74 면(지령 거부 — 팔은 그 구간을 움직이지 않음) 이 단계를 실패로 끝내지 않고 종전 진입 준비 경로
+        // (기준 자세 복귀 → 작업 준비 위치 → 평면 경유 진입)로 넘긴다. 가로 용접선(J6 −270°) 뒤 수직 용접선(J6 −180°)으로 옮기는
+        // 이송은 재시도도 같은 rc=74 였다(실기 2026-12-01 03:42 SM L2-R01C05-5·6·7 — 수직 3건 모두 실패).
+        StepResult? TransitRejected(string what)
+        {
+            _logger.LogWarning("[Cobot 검사위치 이동] 면 앞 이송 {What} 이 재시도에도 rc=74 거부 — 진입 준비 경로(기준 자세 복귀 → 진입)로 전환", what);
+            return null;
+        }
         // 컨트롤러가 지령을 받자마자 rc=74(결함 main=1/sub=2, 곧 해제)로 거부하는 일이 있다 — 앞 TASK 가 실패로 끝난 직후의 첫
         // 이동에서 잦다(실기 2026-12-01 01:07·01:08·03:18 SM 면 앞 이송). 복귀 경로처럼 오류 해제 뒤 같은 목표로 1회 다시 보낸다.
         var k = 0;
@@ -1659,12 +1667,14 @@ public class CobotInspectionMoveStep : ISequenceStep
         if (plan.Lift is not null)
         {
             var rc = await SequenceEntry.MoveLRetryOnRejectAsync(_cobot, context, _logger, "면 앞 이송 법선 후퇴", liftPose, ends[k], null, ct);
+            if (rc == SequenceEntry.MoveRejectedRc) return TransitRejected("법선 후퇴");
             if (rc != 0) return StepResult.Fail($"[Cobot 검사위치 이동] 면 앞 이송 법선 후퇴 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
             prevEnd = (liftPose, ends[k]);
             k++;
         }
         {
             var rc = await SequenceEntry.MoveLRetryOnRejectAsync(_cobot, context, _logger, "면 앞 이송 면 방향 이동", plungePose, ends[k], prevEnd, ct);
+            if (rc == SequenceEntry.MoveRejectedRc) return TransitRejected("면 방향 이동");
             if (rc != 0) return StepResult.Fail($"[Cobot 검사위치 이동] 면 앞 이송 면 방향 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
             prevEnd = (plungePose, ends[k]);
             k++;
@@ -1674,6 +1684,7 @@ public class CobotInspectionMoveStep : ISequenceStep
         if (plan.LevelMm > 0.5)
         {
             var rc = await SequenceEntry.MoveLRetryOnRejectAsync(_cobot, context, _logger, "면 앞 이송 법선 진입", target, ends[k], prevEnd, ct);
+            if (rc == SequenceEntry.MoveRejectedRc) return TransitRejected("법선 진입");
             if (rc != 0) return StepResult.Fail($"[Cobot 검사위치 이동] 면 앞 이송 법선 진입 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
         }
 
