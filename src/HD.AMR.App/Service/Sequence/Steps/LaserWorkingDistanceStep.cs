@@ -373,6 +373,34 @@ public class LaserWorkingDistanceStep : ISequenceStep
     /// <summary>컨트롤러 '목표 자세 도달 불가' 반환값 — 지령을 받지 않고 거부한다(팔은 움직이지 않음).</summary>
     internal const int UnreachableRc = 112;
 
+    /// <summary>depth 센터 평행이동 끝에서 같은 방향으로 더 남아 있어야 할 여유 [mm] — 뒤이은 Peak·Bead 센터링 몫
+    /// (실기 비드 오프셋 50~60mm).</summary>
+    internal const double ShiftHeadroomMm = 100.0;
+
+    /// <summary>여유 자리에서 팔꿈치(|J3|)가 이보다 펴지면 여유 없음으로 본다 [도] — 다 편 팔은 조금만 더 가도 rc=112.</summary>
+    internal const double ShiftHeadroomMinElbowDeg = 15.0;
+
+    /// <summary>
+    /// 이동(<paramref name="move"/>, 툴 오프셋) 끝에서 depth 센터 평행이동 방향(<paramref name="shift"/>)으로 <see cref="ShiftHeadroomMm"/>
+    /// 더 간 자리가 같은 팔 가지로 닿는지. 닿으면 null, 아니면 사유. 움직이지 않는다.
+    /// </summary>
+    private async Task<string?> ShiftHeadroomBlockerAsync(SequenceContext context, double[] cur, double[] move, double[] shift, CancellationToken ct)
+    {
+        var n = Math.Sqrt(shift[0] * shift[0] + shift[1] * shift[1] + shift[2] * shift[2]);
+        if (n < 1.0) return null;
+        var ext = new double[6];
+        for (var i = 0; i < 3; i++) ext[i] = move[i] + shift[i] / n * ShiftHeadroomMm;
+        var pose = FrameMath.FromFrame(ext, cur);
+        var curJ = await _cobot.Rpc.GetActualJointPosAsync(ct: ct);
+        double[] j;
+        try { j = await _cobot.Rpc.GetInverseKinNearestAsync(pose, curJ, context.Tool, 0, ct); }
+        catch (InvalidOperationException) { return $"{ShiftHeadroomMm:0}mm 더 간 자리 도달 불가"; }
+        if (Math.Abs(j[2]) < ShiftHeadroomMinElbowDeg) return $"{ShiftHeadroomMm:0}mm 더 간 자리에서 팔이 거의 펴짐(J3 {j[2]:0.0}°)";
+        if (CobotInspectionMoveStep.IsWristFlip(curJ, j) || FairinoRpcClient.IsElbowFlip(curJ, j))
+            return $"{ShiftHeadroomMm:0}mm 더 간 자리가 다른 팔 가지";
+        return null;
+    }
+
     private async Task<(bool Ok, string Note)> ReturnLateralAsync(SequenceContext context, ToolAxisDir depthAxis, CancellationToken ct)
     {
         double[]? reference;
@@ -430,29 +458,39 @@ public class LaserWorkingDistanceStep : ISequenceStep
             "[레이저 WD 거리 조정] {Ref} 정면 횡복귀: 툴 X{Dx:+0.0;-0.0} / Y{Dy:+0.0;-0.0} / Z{Dz:+0.0;-0.0} mm (광축 {Axis}·자세 유지){Shift}",
             refSource, dx, dy, dz, depthAxis, shiftNote);
 
+        // 가로 정렬로 depth 센터 평행이동이 위·아래(~200mm)로 가면, 이동 자체는 닿아도 그 끝에서 Peak·Bead 센터링이 같은 쪽으로
+        // 더 가야 할 때 팔이 다 펴져 막힌다(실기 2026-12-01 03:18 SM L2-R01C05-2: WD 이동 TCP z 1638 성공 → Bead1 +59mm rc=112).
+        // 그래서 정렬된 상태면 움직이기 전에 그 방향으로 여유가 있는지 보고, 없으면 정렬을 되돌려 이동을 옆(용접선 방향)으로 돌린다.
+        async Task<bool> UnlevelAndRecomputeAsync(string reason)
+        {
+            if (await CobotInspectionMoveStep.UnlevelSeamAsync(_cobot, context, depthAxis, _logger, ct) is { } why)
+            {
+                _logger.LogWarning("[레이저 WD 거리 조정] {Reason} — 가로 정렬 되돌림도 불가: {Why}", reason, why);
+                return false;
+            }
+            cur = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
+            offset = InspectionAlignmentAnchor.ReturnOffset(reference, cur, depthAxis);
+            (dx, dy, dz) = (offset[0], offset[1], offset[2]);
+            if (!returnNeeded) { dx = dy = dz = 0; offset = new double[6]; }
+            move = (double[])offset.Clone();
+            for (var i = 0; i < 3; i++) move[i] += shift![i];
+            shiftNote += $" — {reason}: 가로 정렬을 되돌리고(세로 진행축) 이동";
+            _logger.LogInformation(
+                "[레이저 WD 거리 조정] {Reason} — 가로 정렬 되돌린 뒤 횡복귀: 툴 X{Dx:+0.0;-0.0} / Y{Dy:+0.0;-0.0} / Z{Dz:+0.0;-0.0} mm + depth 센터 평행이동",
+                reason, dx, dy, dz);
+            return true;
+        }
+
+        if (shift is not null && context.SeamLeveledInImage
+            && await ShiftHeadroomBlockerAsync(context, cur, move, shift, ct) is { } tight)
+            await UnlevelAndRecomputeAsync($"depth 센터 평행이동 방향 여유 부족({tight})");
+
         var rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, move,
             tool: context.Tool, vel: context.Velocity, ct: ct);
-        if (rc == UnreachableRc && shift is not null && context.SeamLeveledInImage)
-        {
-            // 가로 정렬 때문에 depth 센터 평행이동이 위·아래로 가서 닿지 않는다 — 정렬을 되돌리면 그 이동이 용접선을 따라 옆으로 간다.
-            if (await CobotInspectionMoveStep.UnlevelSeamAsync(_cobot, context, depthAxis, _logger, ct) is { } why)
-                _logger.LogWarning("[레이저 WD 거리 조정] 횡복귀 도달 불가 — 가로 정렬 되돌림도 불가: {Why}", why);
-            else
-            {
-                cur = await _cobot.Rpc.GetTcpPoseInBaseAsync(context.Tool, ct);
-                offset = InspectionAlignmentAnchor.ReturnOffset(reference, cur, depthAxis);
-                (dx, dy, dz) = (offset[0], offset[1], offset[2]);
-                if (!returnNeeded) { dx = dy = dz = 0; offset = new double[6]; }
-                move = (double[])offset.Clone();
-                for (var i = 0; i < 3; i++) move[i] += shift[i];
-                shiftNote += " — 가로 정렬로는 닿지 않아 정렬을 되돌리고(세로 진행축) 다시 이동";
-                _logger.LogInformation(
-                    "[레이저 WD 거리 조정] 가로 정렬 되돌린 뒤 횡복귀 재시도: 툴 X{Dx:+0.0;-0.0} / Y{Dy:+0.0;-0.0} / Z{Dz:+0.0;-0.0} mm + depth 센터 평행이동",
-                    dx, dy, dz);
-                rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, move,
-                    tool: context.Tool, vel: context.Velocity, ct: ct);
-            }
-        }
+        if (rc == UnreachableRc && shift is not null && context.SeamLeveledInImage
+            && await UnlevelAndRecomputeAsync("가로 정렬로는 횡복귀 도달 불가"))
+            rc = await _cobot.Rpc.MoveByToolOffsetAsync(cur, user: 0, move,
+                tool: context.Tool, vel: context.Velocity, ct: ct);
         if (rc != 0)
             return (false, $"검사 준비 위치 횡복귀 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
 

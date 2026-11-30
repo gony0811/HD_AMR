@@ -1652,21 +1652,28 @@ public class CobotInspectionMoveStep : ISequenceStep
             Fmt(target), reference[5], seed[5], segments.Sum(s => s.Poses.Count));
 
         // ── 실행 ─────────────────────────────────────────────────────────
+        // 컨트롤러가 지령을 받자마자 rc=74(결함 main=1/sub=2, 곧 해제)로 거부하는 일이 있다 — 앞 TASK 가 실패로 끝난 직후의 첫
+        // 이동에서 잦다(실기 2026-12-01 01:07·01:08·03:18 SM 면 앞 이송). 복귀 경로처럼 오류 해제 뒤 같은 목표로 1회 다시 보낸다.
         var k = 0;
+        (double[] Pose, double[] Joints)? prevEnd = null;
         if (plan.Lift is not null)
         {
-            var rc = await _cobot.Rpc.MoveLAsync(liftPose, ends[k++], tool: context.Tool, user: 0, vel: context.Velocity, ct: ct);
+            var rc = await SequenceEntry.MoveLRetryOnRejectAsync(_cobot, context, _logger, "면 앞 이송 법선 후퇴", liftPose, ends[k], null, ct);
             if (rc != 0) return StepResult.Fail($"[Cobot 검사위치 이동] 면 앞 이송 법선 후퇴 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
+            prevEnd = (liftPose, ends[k]);
+            k++;
         }
         {
-            var rc = await _cobot.Rpc.MoveLAsync(plungePose, ends[k++], tool: context.Tool, user: 0, vel: context.Velocity, ct: ct);
+            var rc = await SequenceEntry.MoveLRetryOnRejectAsync(_cobot, context, _logger, "면 앞 이송 면 방향 이동", plungePose, ends[k], prevEnd, ct);
             if (rc != 0) return StepResult.Fail($"[Cobot 검사위치 이동] 면 앞 이송 면 방향 이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
+            prevEnd = (plungePose, ends[k]);
+            k++;
         }
         // 접근점이 바뀌었다 — 진입점(문)·진입 자세는 처음 들어온 그대로 둔다.
         ApproachPathMemory.Record(rec with { ApproachPoint = approach.ToArray(), StandoffMm = approachStandoffMm });
         if (plan.LevelMm > 0.5)
         {
-            var rc = await _cobot.Rpc.MoveLAsync(target, ends[k], tool: context.Tool, user: 0, vel: context.Velocity, ct: ct);
+            var rc = await SequenceEntry.MoveLRetryOnRejectAsync(_cobot, context, _logger, "면 앞 이송 법선 진입", target, ends[k], prevEnd, ct);
             if (rc != 0) return StepResult.Fail($"[Cobot 검사위치 이동] 면 앞 이송 법선 진입 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
         }
 

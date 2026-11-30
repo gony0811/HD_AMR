@@ -446,8 +446,14 @@ internal static class SequenceEntry
             }
             else if (retract?.SkipReason is { } gate && await gate(ct) is { } skip)
             {
-                // 벽에서 충분히 떨어져 있다(Teaching 홈 이동) — 후퇴 없이 경유점으로 관절 이동한다.
+                // 벽에서 충분히 떨어져 있다(Teaching 홈 이동) — 후퇴는 하지 않는다. 그래도 다음 관절 이동이 면 쪽으로 휘는지는
+                // 본다: 지금 TCP 를 면으로 두고(가장 보수적 — 판정은 출발·도착보다 더 붙지 않는지라 상대적) 경로 탐색으로 넘긴다.
+                // 종전에는 면이 없어 점검 없이 바로 관절 이동했다(실기 2026-12-01 03:22 SM 수직 줄 점2 탐색 중 EMO 뒤 홈 이동:
+                // TCP–벽 453mm 로 후퇴 생략 → 작업 준비 위치 관절 이동이 벽 쪽으로 휘어 운영자 EMO).
                 logger.LogInformation("기준 자세 복귀: 벽면 후퇴 생략 — {Reason}", skip);
+                if (remembered is { } rmSkip) wall = rmSkip;
+                else if (ctx.OpticalAxis is { } axSkip && Unit(PlanRetract(beforeRetract, opticalAxis: axSkip).OffsetBase) is { } outSkip)
+                    wall = (beforeRetract.Take(3).ToArray(), VerticalizeWallOut(outSkip));
             }
             else
             {
@@ -722,7 +728,7 @@ internal static class SequenceEntry
     /// <paramref name="before"/> 가 있으면 재시도 전에 그 점(앞 선분의 끝)으로 먼저 다시 간다.
     /// rc=74 가 아니거나 재시도할 수 없으면 원래 rc 를 돌려준다.
     /// </summary>
-    private static async Task<int> MoveLRetryOnRejectAsync(
+    internal static async Task<int> MoveLRetryOnRejectAsync(
         CobotService cobot, SequenceContext ctx, ILogger logger, string what,
         double[] target, double[] joints, (double[] Pose, double[] Joints)? before, CancellationToken ct)
     {
