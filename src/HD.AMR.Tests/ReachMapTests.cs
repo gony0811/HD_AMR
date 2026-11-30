@@ -113,6 +113,62 @@ public class ReachMapTests
         Assert.True(d > 1 || Math.Abs(poses[3][3] - poses[0][3]) > 1);
     }
 
+    // 최근접 해가 손목 반전이어도 같은 자세의 다른 해가 같은 가지면 도달 — 운영 ② 는 해를 전부 받아 손목 유지 해부터 고른다
+    // (실기 2026-12-01 SM L2-R01C08-1: 최근접 J5 +90→−28°, 같은 가지 해 J5 +28° 로 5회 거짓 제외).
+    [Fact]
+    public async Task 최근접_해가_손목_반전이어도_같은_가지_해가_있으면_도달()
+    {
+        var robot = Robot() with
+        {
+            StartJointsByWall = new Dictionary<string, double[]> { ["SM"] = new[] { 0.0, -60, 90, -120, 40, 0 } },
+        };
+        var same = new[] { 0.0, -60, 90, -120, 40, 0 };
+        var r = await ReachMap.BuildAsync(Spec("SM", new[] { 1300.0 }), robot,
+            (pose, _, seed, _) => Task.FromResult<double[]?>(
+                seed is { Length: 6 } && seed[4] > 0 && seed[3] == -120 && seed[0] == 0 && seed[1] == -60 && seed[2] == 90 && seed[5] == 0
+                    && ReferenceEquals(seed, robot.StartJointsByWall!["SM"]) ? new[] { 0.0, -60, 90, -120, -40, 0 } : same),
+            null, null, default,
+            (pose, _, seed, _) => Task.FromResult<IReadOnlyList<double[]>>(new[] { new[] { 0.0, -60, 90, -120, -40, 0 }, same }));
+
+        Assert.Equal(ReachStatus.Ok, r.Cells[0].Status);
+        Assert.Contains("같은 가지 해", r.Cells[0].Reason);
+    }
+
+    [Fact]
+    public async Task 해_전부가_손목_반전이면_가지전환_그대로()
+    {
+        var robot = Robot() with
+        {
+            StartJointsByWall = new Dictionary<string, double[]> { ["SM"] = new[] { 0.0, -60, 90, -120, -40, 0 } },
+        };
+        var r = await ReachMap.BuildAsync(Spec("SM", new[] { 1300.0 }), robot,
+            (pose, _, _, _) => Task.FromResult<double[]?>(new[] { 0.0, -60, 90, -120, 40, 0 }), null, null, default,
+            (pose, _, _, _) => Task.FromResult<IReadOnlyList<double[]>>(new[] { new[] { 0.0, -60, 90, -120, 40, 0 } }));
+
+        Assert.Equal(ReachStatus.BranchChange, r.Cells[0].Status);
+    }
+
+    // 같은 상황을 FR5 모델(현 장비 장착·검사 툴)로 — 정차 1340mm, 맨 위 가로 용접선 시작점(차체 y −540, 바닥 2363mm).
+    [Fact]
+    public async Task SM_맨위_용접선_시작점은_작업준비_출발로_같은_가지로_닿는다()
+    {
+        var kin = Fr5Kinematics.Fr5Wml;
+        var tool = Fr5Kinematics.InspectionTool;
+        var limits = PostureLimits.Default.Normalized();
+        var ready = new[] { -0.483, -20.153, 127.336, -107.386, 89.908, -179.607 };
+        var robot = new ReachMapRobot(new double[] { 0, 0, 927, 0, 0, 180 }, ApproachReach.ToolLengthMm(tool), limits,
+            ToolAxisDir.PlusZ, Envelope: CobotEnvelope.Default,
+            StartJointsByWall: new Dictionary<string, double[]> { ["SM"] = ready });
+        var spec = new ReachMapSpec(new[] { "SM" }, new[] { 0.0 }, new[] { 1340.0 }, new[] { -540.0 },
+            new[] { ReachStationFrame.CellZMm("SM", 2363) }, ApproachStandoffMm: 400);
+
+        var before = await ReachMap.BuildAsync(spec, robot, ReachMapService.OfflineInverseKin(kin, tool, limits, CobotEnvelope.Default, 180));
+        var after = await ReachMap.BuildAsync(spec, robot, ReachMapService.OfflineInverseKin(kin, tool, limits, CobotEnvelope.Default, 180),
+            null, null, default, ReachMapService.OfflineInverseKinAll(kin, tool));
+
+        Assert.True(after.Cells[0].Usable, $"수정 후: {after.Cells[0].Status} {after.Cells[0].Reason} (수정 전: {before.Cells[0].Status} {before.Cells[0].Reason})");
+    }
+
     [Fact]
     public async Task 반대_비틀림도_손목_반전이면_가지전환_그대로()
     {

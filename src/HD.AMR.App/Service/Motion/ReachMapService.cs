@@ -97,7 +97,8 @@ public class ReachMapService
             async (pose, _, seed, c) => seed is { Length: 6 }
                 ? await _cobot.Rpc.GetInverseKinNearestAsync(pose, seed, tool, 0, c)
                 : await _cobot.Rpc.GetInverseKinForMoveAsync(pose, tool, 0, c),
-            null, progress, ct);
+            null, progress, ct,
+            async (pose, _, seed, c) => await _cobot.Rpc.GetInverseKinRankedAsync(pose, seed, tool, 0, c));
     }
 
     /// <summary>
@@ -141,7 +142,8 @@ public class ReachMapService
         var normalized = limits.Normalized();
         return await ReachMap.BuildAsync(spec, robot,
             OfflineInverseKin(kin, tool, normalized, CobotEnvelope.Default, mount[5]),
-            (pose, start, _) => SameBranchBlocker(kin, tool, normalized, pose, start), progress, ct);
+            (pose, start, _) => SameBranchBlocker(kin, tool, normalized, pose, start), progress, ct,
+            OfflineInverseKinAll(kin, tool));
     }
 
     /// <summary>
@@ -160,6 +162,19 @@ public class ReachMapService
                 ? null
                 : j => envelope.Evaluate(kin, j, strokeMm, mountYawDeg).Collides;
             return Task.FromResult(kin.InverseBest(pose, tool, limits, seed, collides));
+        };
+
+    /// <summary>오프라인 IK 해 전부 — 시드에 가까운(관절별 최대 차) 순, 시드 쪽 ±360° 감김으로 맞춘다.</summary>
+    public static Func<double[], double, double[], CancellationToken, Task<IReadOnlyList<double[]>>> OfflineInverseKinAll(
+        Fr5Kinematics kin, double[] tool)
+        => (pose, _, seed, _) =>
+        {
+            static double W(double a, double b) { var d = (a - b) % 360; if (d > 180) d -= 360; if (d < -180) d += 360; return d; }
+            IReadOnlyList<double[]> list = kin.InverseAll(pose, tool)
+                .Select(j => j.Select((v, i) => seed[i] + W(v, seed[i])).ToArray())
+                .OrderBy(j => j.Zip(seed, (a, b) => Math.Abs(a - b)).Max())
+                .ToList();
+            return Task.FromResult(list);
         };
 
     /// <summary>

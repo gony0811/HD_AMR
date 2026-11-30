@@ -64,13 +64,18 @@ public static class ReachMap
     /// <param name="inverseKin">(BASE pose, 스트로크 h[mm], 시드 관절각 또는 null) → 관절각[6].</param>
     /// <param name="explainBranch">가지 전환 셀에서 (② pose, 출발 관절각) → 출발 자세와 같은 가지 해가 왜 안 되는지
     /// (예: "J4 관절한계 (91.0° ∈ [-265, 85])"). null 이면 사유에 넣지 않는다.</param>
+    /// <param name="inverseKinAll">(BASE pose, 스트로크, 시드) → 그 자세의 IK 해 <b>전부</b>(시드 기준 순위). 주면 ② 최근접 해가
+    /// 가지 전환일 때 같은 가지·이동 한도 안의 다른 해를 찾아 판정한다 — 운영 ② 는 해를 전부 받아 손목 유지 해부터 고르므로
+    /// 최근접 해 하나만 보면 실제로는 닿는 셀을 거부한다(실기 2026-12-01 SM L2-R01C08-1: 최근접 해 J5 +90→−28°,
+    /// 같은 가지 해 J5 +28°·J4 136° 회전으로 진입 가능).</param>
     public static async Task<ReachMapResult> BuildAsync(
         ReachMapSpec spec,
         ReachMapRobot robot,
         Func<double[], double, double[]?, CancellationToken, Task<double[]?>> inverseKin,
         Func<double[], double[], double, string?>? explainBranch = null,
         IProgress<ReachMapProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<double[], double, double[], CancellationToken, Task<IReadOnlyList<double[]>>>? inverseKinAll = null)
     {
         var limits = robot.Limits.Normalized();
         var walls = spec.WallCodes
@@ -92,7 +97,7 @@ public static class ReachMap
         foreach (var z in ZsFor(spec, wall!))
         {
             ct.ThrowIfCancellationRequested();
-            var (cell, calls) = await EvaluateAsync(spec, robot, limits, code, h, x, y, z, inverseKin, explainBranch, ct)
+            var (cell, calls) = await EvaluateAsync(spec, robot, limits, code, h, x, y, z, inverseKin, explainBranch, ct, inverseKinAll)
                 .ConfigureAwait(false);
             cells.Add(cell);
             ikCalls += calls;
@@ -117,14 +122,15 @@ public static class ReachMap
         ReachMapSpec spec, ReachMapRobot robot, PostureLimits limits,
         string code, double h, double x, double y, double z,
         Func<double[], double, double[]?, CancellationToken, Task<double[]?>> inverseKin,
-        Func<double[], double[], double, string?>? explainBranch, CancellationToken ct)
+        Func<double[], double[], double, string?>? explainBranch, CancellationToken ct,
+        Func<double[], double, double[], CancellationToken, Task<IReadOnlyList<double[]>>>? inverseKinAll = null)
     {
         var (cell, calls) = await EvaluateSpinAsync(spec, robot, limits, code, h, x, y, z, robot.ToolSpinDeg,
-            inverseKin, explainBranch, ct).ConfigureAwait(false);
+            inverseKin, explainBranch, ct, inverseKinAll).ConfigureAwait(false);
         if (cell.Status != ReachStatus.BranchChange) return (cell, calls);
 
         var (alt, altCalls) = await EvaluateSpinAsync(spec, robot, limits, code, h, x, y, z, robot.ToolSpinDeg + 180.0,
-            inverseKin, explainBranch, ct).ConfigureAwait(false);
+            inverseKin, explainBranch, ct, inverseKinAll).ConfigureAwait(false);
         calls += altCalls;
         return alt.Status is ReachStatus.Ok or ReachStatus.Tight or ReachStatus.FlangeShort
             ? (alt with { Reason = alt.Reason + " — 비틀림 180° 반대로(기본 비틀림은 " + cell.Reason + ")" }, calls)
@@ -135,7 +141,8 @@ public static class ReachMap
         ReachMapSpec spec, ReachMapRobot robot, PostureLimits limits,
         string code, double h, double x, double y, double z, double spinDeg,
         Func<double[], double, double[]?, CancellationToken, Task<double[]?>> inverseKin,
-        Func<double[], double[], double, string?>? explainBranch, CancellationToken ct)
+        Func<double[], double[], double, string?>? explainBranch, CancellationToken ct,
+        Func<double[], double, double[], CancellationToken, Task<IReadOnlyList<double[]>>>? inverseKinAll = null)
     {
         double[]? start = robot.StartJointsByWall is { } starts && starts.TryGetValue(code, out var s) && s is { Length: 6 }
             ? s : null;
@@ -145,9 +152,10 @@ public static class ReachMap
         var reach = ApproachReach.Check(approach.NormalDistanceMm, spec.ApproachStandoffMm,
                                         robot.ToolLengthMm, limits.MinFlangeReachMm);
 
+        var altNote = "";
         ReachCell Cell(ReachStatus status, string reason, double? margin = null,
                        double[]? jA = null, double[]? jL = null, double[]? jF = null)
-            => new(code, h, x, y, z, status, reason, margin, reach.FlangeReachMm,
+            => new(code, h, x, y, z, status, reason + altNote, margin, reach.FlangeReachMm,
                    approach.NormalDistanceMm, jA, jL, jF);
 
         // 면이 코봇 뒤에 있거나 좌표가 팔 규모를 크게 벗어나면 IK 를 부르지 않는다 — 컨트롤러 왕복 절약.
@@ -174,6 +182,20 @@ public static class ReachMap
         // 운영 ② 는 출발 자세에서 같은 팔꿈치·손목 가지로, 관절별 이동이 작게 가야 한다(그렇지 않은 해는 이동하지 않는다 —
         // CobotInspectionMoveStep 평면 경유 접근). 여기서 뒤집힌 가지로만 닿는 셀을 '도달' 로 치면 시뮬레이션과 실기가
         // 어긋난다(실기 2026-11-02 L4-R03C09 H2: 같은 가지 해 J4 91° > 85°, 손목 뒤집힌 해만 범위 안).
+        if (start is not null
+            && BranchChangeReason(limits.NormalizeJoints(start), limits.NormalizeJoints(jA), robot.MaxEntryJointTravelDeg) is { } branch0
+            && inverseKinAll is not null)
+        {
+            // 최근접 해가 가지를 바꿔도 같은 가지 해가 있으면 운영 ② 는 그 해로 들어간다 — 그 해로 정렬 준비·초점까지 다시 잇는다.
+            var (alt, altCalls) = await SameBranchChainAsync(approach, align, focus, h, start, limits,
+                robot.MaxEntryJointTravelDeg, inverseKin, inverseKinAll, ct).ConfigureAwait(false);
+            calls += altCalls;
+            if (alt is { } a3)
+            {
+                (jA, jL, jF) = a3;
+                altNote = $" — 최근접 해는 {branch0}, 같은 가지 해(J5 {jA[4]:0.0}°)로 판정";
+            }
+        }
         if (start is not null
             && BranchChangeReason(limits.NormalizeJoints(start), limits.NormalizeJoints(jA), robot.MaxEntryJointTravelDeg) is { } branch)
         {
@@ -292,6 +314,39 @@ public static class ReachMap
         if (travel > maxTravelDeg)
             parts.Add($"J{joint + 1} {travel:0}° 이동 > {maxTravelDeg:0}°");
         return parts.Count == 0 ? null : "가지 전환 — " + string.Join(", ", parts);
+    }
+
+    /// <summary>
+    /// ② 자세의 IK 해 전부 중 출발 자세와 같은 가지(<see cref="BranchChangeReason"/> 없음)·손목 여유(|J5| ≥ 허용 범위)인 해를 순위대로
+    /// 보고, 그 해에서 정렬 준비·초점까지 이어 풀리는 첫 해를 돌려준다. 없으면 null.
+    /// </summary>
+    private static async Task<((double[] A, double[] L, double[] F)? Chain, int Calls)> SameBranchChainAsync(
+        SeamBaseTarget approach, SeamBaseTarget align, SeamBaseTarget focus, double h, double[] start, PostureLimits limits,
+        double maxTravelDeg,
+        Func<double[], double, double[]?, CancellationToken, Task<double[]?>> inverseKin,
+        Func<double[], double, double[], CancellationToken, Task<IReadOnlyList<double[]>>> inverseKinAll, CancellationToken ct)
+    {
+        if (approach.TargetPoseBase is null) return (null, 0);
+        IReadOnlyList<double[]> sols;
+        try { sols = await inverseKinAll(approach.TargetPoseBase, h, start, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) { return (null, 1); }
+        var calls = 1;
+        var s = limits.NormalizeJoints(start);
+        foreach (var sol in sols)
+        {
+            if (sol is not { Length: 6 }) continue;
+            var n = limits.NormalizeJoints(sol);
+            if (BranchChangeReason(s, n, maxTravelDeg) is not null || Math.Abs(n[4]) < limits.WristMarginDeg) continue;
+            var (jL, _) = await SolveAsync(align, h, sol, inverseKin, ct).ConfigureAwait(false);
+            calls++;
+            if (jL is null) continue;
+            var (jF, _) = await SolveAsync(focus, h, jL, inverseKin, ct).ConfigureAwait(false);
+            calls++;
+            if (jF is null) continue;
+            return ((sol, jL, jF), calls);
+        }
+        return (null, calls);
     }
 
     private static async Task<(double[]? Joints, string? Error)> SolveAsync(
