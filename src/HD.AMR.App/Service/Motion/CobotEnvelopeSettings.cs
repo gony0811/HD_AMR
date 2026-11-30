@@ -22,6 +22,10 @@ public class CobotEnvelopeSettings
     /// <summary>차체 전체 폭(좌우 대칭).</summary>
     public double BodyWidthMm { get; set; } = 700;
 
+    /// <summary>차체 윗면 전장품 커버 꼭대기 높이(바닥 기준) — 차체 윗면 전체를 덮는다. 0 또는 차체 윗면 이하면 커버 없음.
+    /// 현 장비 920(2026-12-01 실측).</summary>
+    public double CoverTopMm { get; set; } = 920;
+
     /// <summary>받침 기둥 높이 — 차체 윗면 → 코봇 BASE 면. 리프트가 있으면 스트로크 0 일 때 높이.</summary>
     public double ColumnHeightMm { get; set; } = 160;
 
@@ -67,6 +71,9 @@ public class CobotEnvelopeSettings
         if (TowerRearToMm < TowerRearFromMm) errors.Add($"TowerRearToMm({TowerRearToMm}) < TowerRearFromMm({TowerRearFromMm})");
         if (EffectiveBaseHeightMm < BodyHeightMm)
             errors.Add($"BASE 높이({EffectiveBaseHeightMm})가 차체 윗면({BodyHeightMm})보다 낮음");
+        if (CoverTopMm < 0) errors.Add($"{nameof(CoverTopMm)}={CoverTopMm} (음수 불가)");
+        if (CoverTopMm > BodyHeightMm && EffectiveBaseHeightMm < CoverTopMm)
+            errors.Add($"BASE 높이({EffectiveBaseHeightMm})가 전장 커버({CoverTopMm})보다 낮음");
         if (ToolOuterRadiusMm < ToolBodyRadiusMm)
             errors.Add($"ToolOuterRadiusMm({ToolOuterRadiusMm}) < ToolBodyRadiusMm({ToolBodyRadiusMm})");
         if (errors.Count > 0)

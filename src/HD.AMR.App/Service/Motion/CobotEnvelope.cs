@@ -35,6 +35,17 @@ public sealed record CobotEnvelope
     /// <summary>차체 윗면 높이 [mm].</summary>
     public double AmrHeightMm { get; init; } = 767;
 
+    /// <summary>
+    /// 차체 윗면 전장품 커버 꼭대기 높이(바닥 기준) [mm] — 차체 윗면 전체(차체 평면 크기)를 덮는다. 0 이하이거나
+    /// <see cref="AmrHeightMm"/> 이하면 커버 없음. 현 장비 값은 설정(<see cref="CobotEnvelopeSettings.CoverTopMm"/> = 920)이
+    /// 준다(실기 2026-12-01 01:08 SM 복귀: 모델이 커버를 몰라 J6 가 커버 위 80mm 까지 내려오는 직선 복귀를 여유 280mm 로
+    /// 보고 통과시켜 운영자 EMO).
+    /// </summary>
+    public double CoverTopMm { get; init; }
+
+    /// <summary>커버를 반영한 차체 위 장애물 꼭대기 — 기둥·신호탑은 이 높이부터 선다.</summary>
+    public double DeckTopMm => Math.Max(AmrHeightMm, CoverTopMm);
+
     /// <summary>받침 기둥 사각 단면 반폭 [mm] — 차체 중심, 차체 윗면 → BASE.</summary>
     public double ColumnHalfMm { get; init; } = 100;
 
@@ -47,8 +58,9 @@ public sealed record CobotEnvelope
     public double TowerHalfWidthMm { get; init; } = 108;
     public double TowerHeightMm { get; init; } = 46;
 
-    /// <summary>신호탑 꼭대기 높이 [mm] — 차체 윗면 + <see cref="TowerHeightMm"/>.</summary>
-    public double TowerTopMm => AmrHeightMm + TowerHeightMm;
+    /// <summary>신호탑 꼭대기 높이 [mm] — 차체 위 장애물 꼭대기(커버 포함) + <see cref="TowerHeightMm"/>.
+    /// 신호탑이 커버 위에 있는지 몰라 높은 쪽(안전 쪽)으로 둔다.</summary>
+    public double TowerTopMm => DeckTopMm + TowerHeightMm;
 
     /// <summary>J2·J3 축 방향 가로 오프셋 — 어깨(상완 위치)·팔꿈치 이후(전완 위치) [mm].</summary>
     public double ShoulderOffsetMm { get; init; } = 185;
@@ -71,7 +83,7 @@ public sealed record CobotEnvelope
         ("검사 툴(몸체)", 0.0, 293.0, 169.0),
     };
 
-    private static volatile CobotEnvelope _configured = new();
+    private static volatile CobotEnvelope _configured = FromSettings(new CobotEnvelopeSettings());
     private static volatile CobotEnvelope _default = _configured;
 
     /// <summary>
@@ -107,7 +119,7 @@ public sealed record CobotEnvelope
         var cfg = _configured;
         var ok = double.TryParse(raw, System.Globalization.NumberStyles.Float,
                      System.Globalization.CultureInfo.InvariantCulture, out var v)
-                 && double.IsFinite(v) && v is >= MinBaseHeightMm and <= MaxBaseHeightMm && v >= cfg.AmrHeightMm;
+                 && double.IsFinite(v) && v is >= MinBaseHeightMm and <= MaxBaseHeightMm && v >= cfg.DeckTopMm;
         _default = ok ? cfg with { BaseHeightMm = v } : cfg;
         return ok || string.IsNullOrWhiteSpace(raw);
     }
@@ -124,6 +136,7 @@ public sealed record CobotEnvelope
             AmrRearMm = s.BodyRearMm,
             AmrHalfWidthMm = s.BodyWidthMm / 2,
             AmrHeightMm = s.BodyHeightMm,
+            CoverTopMm = s.CoverTopMm,
             ColumnHalfMm = s.ColumnWidthMm / 2,
             TowerRearFromMm = s.TowerRearFromMm,
             TowerRearToMm = s.TowerRearToMm,
@@ -135,7 +148,8 @@ public sealed record CobotEnvelope
     }
 
     public override string ToString() =>
-        $"BASE {BaseHeightMm:0}mm({(LiftInstalled ? "리프트 + 스트로크" : "고정")}), 차체 +{AmrFrontMm:0}/−{AmrRearMm:0}×±{AmrHalfWidthMm:0}×{AmrHeightMm:0}, " +
+        $"BASE {BaseHeightMm:0}mm({(LiftInstalled ? "리프트 + 스트로크" : "고정")}), 차체 +{AmrFrontMm:0}/−{AmrRearMm:0}×±{AmrHalfWidthMm:0}×{AmrHeightMm:0}" +
+        (CoverTopMm > AmrHeightMm ? $"(전장 커버 {CoverTopMm:0})" : "") + ", " +
         $"{ColumnName} {ColumnHalfMm * 2:0}×{ColumnHalfMm * 2:0}, 신호탑 꼭대기 {TowerTopMm:0}mm";
 
     /// <summary>
@@ -173,25 +187,38 @@ public sealed record CobotEnvelope
             ("손목2(J5)", O(4), O(5), WristRadiusMm, false),
             ("손목3(J6)", O(5), O(6), WristRadiusMm, false),
         };
+        var armCount = parts.Count;
         foreach (var t in ToolSegments)
             parts.Add((t.Name, Along(O(6), z6, t.FromMm), Along(O(6), z6, t.ToMm), t.RadiusMm, false));
 
-        var boxes = new (string Name, double[] Min, double[] Max)[]
+        var deck = DeckTopMm;
+        var boxes = new List<(string Name, double[] Min, double[] Max)>
         {
             ("AMR 차체", new[] { -AmrRearMm, -AmrHalfWidthMm, 0 }, new[] { AmrFrontMm, AmrHalfWidthMm, AmrHeightMm }),
-            ("신호탑", new[] { -TowerRearToMm, -TowerHalfWidthMm, AmrHeightMm }, new[] { -TowerRearFromMm, TowerHalfWidthMm, TowerTopMm }),
-            (ColumnName, new[] { -ColumnHalfMm, -ColumnHalfMm, AmrHeightMm }, new[] { ColumnHalfMm, ColumnHalfMm, baseZ }),
         };
+        if (CoverTopMm > AmrHeightMm)
+            boxes.Add(("전장 커버", new[] { -AmrRearMm, -AmrHalfWidthMm, AmrHeightMm }, new[] { AmrFrontMm, AmrHalfWidthMm, CoverTopMm }));
+        boxes.Add(("신호탑", new[] { -TowerRearToMm, -TowerHalfWidthMm, deck }, new[] { -TowerRearFromMm, TowerHalfWidthMm, TowerTopMm }));
+        if (baseZ > deck)
+            boxes.Add((ColumnName, new[] { -ColumnHalfMm, -ColumnHalfMm, deck }, new[] { ColumnHalfMm, ColumnHalfMm, baseZ }));
+
+        // 검사 툴은 끝이 평평한 원통이다 — 캡슐(끝 반구)로 재면 플랜지 뒤로 반경(169mm)만큼 없는 부분이 생겨, 툴을 수평으로
+        // 차체 앞 끝 위에 둔 자세(진입점·복귀 끝점)를 실제보다 훨씬 가깝게(커버 반영 시 간섭으로) 본다. 원통 겉면 표본으로 잰다.
+        var x6 = new[] { fr[6][0, 0], fr[6][1, 0], fr[6][2, 0] };
+        var y6 = new[] { fr[6][0, 1], fr[6][1, 1], fr[6][2, 1] };
 
         var best = new SelfClearance(double.PositiveInfinity, "", "");
-        foreach (var p in parts)
+        for (var i = 0; i < parts.Count; i++)
         {
+            var p = parts[i];
             var a = Amr(p.A);
             var b = Amr(p.B);
             foreach (var box in boxes)
             {
                 if (p.NearColumn && box.Name == ColumnName) continue;
-                var cl = SegmentBoxDistanceMm(a, b, box.Min, box.Max) - p.R;
+                var cl = i < armCount
+                    ? SegmentBoxDistanceMm(a, b, box.Min, box.Max) - p.R
+                    : CylinderBoxClearanceMm(p.A, p.B, x6, y6, p.R, Amr, box.Min, box.Max);
                 if (cl < best.ClearanceMm) best = new SelfClearance(cl, p.Name, box.Name);
             }
         }
@@ -391,6 +418,63 @@ public sealed record CobotEnvelope
             best = Math.Min(best, Math.Sqrt(dx * dx + dy * dy));
         }
         return inside ? 0 : best;
+    }
+
+    /// <summary>끝이 평평한 원통 겉면 표본 — 축 방향 간격 상한 [mm]·둘레 분할 수.</summary>
+    private const double CylinderAxialStepMm = 20.0;
+    private const int CylinderAngularSteps = 48;
+
+    /// <summary>
+    /// 끝이 평평한 원통(축 a→b, 반경 r, 단면 축 u·v)과 축정렬 상자 사이 여유 [mm] — 겉면(옆면 링·양 끝 원판) 표본점의
+    /// 상자까지 부호 거리 최소. 표본이 상자 안이면 음수(가장 가까운 면까지 깊이). 상자가 원통 속을 꿰뚫는 얇은 경우는
+    /// 축 위 점으로 잡는다. <paramref name="toBox"/> 는 표본점을 상자 좌표로 바꾼다.
+    /// </summary>
+    internal static double CylinderBoxClearanceMm(
+        double[] a, double[] b, double[] u, double[] v, double r, Func<double[], double[]> toBox, double[] min, double[] max)
+    {
+        var axis = new[] { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        var len = Math.Sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+        var rings = Math.Max(1, (int)Math.Ceiling(len / CylinderAxialStepMm));
+        var best = double.PositiveInfinity;
+
+        void Sample(double t, double rad, double ang)
+        {
+            double c = Math.Cos(ang) * rad, s = Math.Sin(ang) * rad;
+            var p = new[]
+            {
+                a[0] + axis[0] * t + u[0] * c + v[0] * s,
+                a[1] + axis[1] * t + u[1] * c + v[1] * s,
+                a[2] + axis[2] * t + u[2] * c + v[2] * s,
+            };
+            var d = SignedPointBoxDistanceMm(toBox(p), min, max);
+            if (d < best) best = d;
+        }
+
+        for (var k = 0; k <= rings; k++)
+        {
+            var t = (double)k / rings;
+            for (var m = 0; m < CylinderAngularSteps; m++) Sample(t, r, 2 * Math.PI * m / CylinderAngularSteps);
+            Sample(t, 0, 0);   // 축 위 — 상자가 원통 속을 꿰뚫는 경우
+        }
+        foreach (var t in new[] { 0.0, 1.0 })   // 양 끝 원판 안쪽
+            foreach (var frac in new[] { 1.0 / 3, 2.0 / 3 })
+                for (var m = 0; m < CylinderAngularSteps / 2; m++) Sample(t, r * frac, 4 * Math.PI * m / CylinderAngularSteps);
+        return best;
+    }
+
+    /// <summary>점–축정렬 상자 부호 거리 [mm] — 바깥이면 최단거리, 안이면 가장 가까운 면까지 거리의 음수.</summary>
+    internal static double SignedPointBoxDistanceMm(double[] p, double[] min, double[] max)
+    {
+        var s = 0.0;
+        var inside = true;
+        var depth = double.PositiveInfinity;
+        for (var i = 0; i < 3; i++)
+        {
+            if (p[i] < min[i]) { s += (min[i] - p[i]) * (min[i] - p[i]); inside = false; }
+            else if (p[i] > max[i]) { s += (p[i] - max[i]) * (p[i] - max[i]); inside = false; }
+            else depth = Math.Min(depth, Math.Min(p[i] - min[i], max[i] - p[i]));
+        }
+        return inside ? -depth : Math.Sqrt(s);
     }
 
     /// <summary>선분–축정렬 상자 최단거리 [mm]. 선분 위 점에서 상자까지 거리는 볼록이라 삼분 탐색으로 찾는다.</summary>

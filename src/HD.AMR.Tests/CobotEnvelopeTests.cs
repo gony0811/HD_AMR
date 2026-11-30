@@ -89,8 +89,45 @@ public class CobotEnvelopeTests
         Assert.Equal(927, Fixed.BaseHeightMm);
         Assert.Equal(767, Fixed.AmrHeightMm);
         Assert.Equal(100, Fixed.ColumnHalfMm);
-        Assert.Equal(813, Fixed.TowerTopMm);
+        Assert.Equal(920, Fixed.CoverTopMm);
+        Assert.Equal(966, Fixed.TowerTopMm);   // 신호탑은 커버 위로 본다(안전 쪽)
         Assert.Equal("고정 기둥", Fixed.ColumnName);
+    }
+
+    // 실기 2026-12-01 01:08 SM 복귀 — 진입점까지 직선으로 내려오던 중 EMO. 그 자리 관절(컨트롤러 실측)에서 플랜지 통이
+    // 전장 커버(920) 위 80mm. 커버를 몰라 툴 몸체 ↔ 차체 121mm 로 보던 자세다.
+    private static readonly double[] SmReturnStop = { -5.8526, -63.2036, 159.612, -96.3938, 84.784, -179.9937 };
+
+    [Fact]
+    public void 전장_커버_위_SM_복귀_정지_자세는_커버와_가깝다()
+    {
+        var c = Fixed.Evaluate(Kin, SmReturnStop, 0, 180);
+        Assert.Equal("전장 커버", c.Obstacle);
+        Assert.InRange(c.ClearanceMm, 0, 100);   // 실측 80mm(J6 통) — 커버 없던 모델은 121mm(차체)
+    }
+
+    [Fact]
+    public void 커버가_없으면_종전_모델과_같다()
+    {
+        var noCover = CobotEnvelope.FromSettings(new CobotEnvelopeSettings { CoverTopMm = 0 });
+        Assert.Equal("AMR 차체", noCover.Evaluate(Kin, SmReturnStop, 0, 180).Obstacle);
+        Assert.Equal(813, noCover.TowerTopMm);
+    }
+
+    [Fact]
+    public void 검사_툴은_끝이_평평한_원통이다()
+    {
+        // 축 x 0→100, 반경 50 원통. 상자가 플랜지 뒤(축 −x) 30mm 에 있으면 캡슐로는 −20mm(간섭)지만 원통은 30mm.
+        double[] Id(double[] p) => p;
+        var cl = CobotEnvelope.CylinderBoxClearanceMm(
+            new[] { 0.0, 0, 0 }, new[] { 100.0, 0, 0 }, new[] { 0.0, 1, 0 }, new[] { 0.0, 0, 1 }, 50, Id,
+            new[] { -100.0, -10, -10 }, new[] { -30.0, 10, 10 });
+        Assert.Equal(30, cl, 1);
+        // 아래 40mm 에 있는 상자 → 옆면에서 −10mm(파고듦).
+        var under = CobotEnvelope.CylinderBoxClearanceMm(
+            new[] { 0.0, 0, 0 }, new[] { 100.0, 0, 0 }, new[] { 0.0, 1, 0 }, new[] { 0.0, 0, 1 }, 50, Id,
+            new[] { 20.0, -200, -300 }, new[] { 80.0, 200, -40 });
+        Assert.Equal(-10, under, 1);
     }
 
     [Fact]
