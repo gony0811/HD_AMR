@@ -54,6 +54,27 @@ public class SeamCorridorTests
         Assert.Null(c.Check(new[] { 100.0, 400, -300 }, "횡이동"));   // 용접선 옆·면 법선 방향은 보지 않는다
     }
 
+    // 실기 2026-12-01 02:42 SM L2-R01C05-2(가로 정렬 끔): depth 카메라 센터 평행이동으로 TCP 가 용접선 방향 −203mm 비켜 선 채
+    // Peak1 센터링 목표 −272mm → 범위(−200) 밖으로 거부. 카메라가 보는 자리(−69mm)로 판정해야 한다.
+    [Fact]
+    public void CameraShift_MapBasis_ChecksCameraPoint()
+    {
+        var c = SeamCorridor.Build(new[] { 1.0, 0, 0 }, 360, null, new[] { 0.0, 0, 0 }, 1, 50, 150)!;
+        Assert.NotNull(c.Check(new[] { -272.0, 0, 0 }, "Peak1"));
+        var shifted = c with { ShiftBase = new[] { -203.0, 0, 0 } };
+        Assert.Null(shifted.Check(new[] { -272.0, 0, 0 }, "Peak1"));
+        Assert.NotNull(shifted.Check(new[] { -420.0, 0, 0 }, "Peak1"));   // 카메라 자리 −217 → 여전히 밖
+    }
+
+    [Fact]
+    public void ShiftInBase_IdentityPose()
+    {
+        var v = SeamCorridor.ShiftInBase(new[] { 10.0, 20, 30, 0, 0, 0 }, new[] { -20.0, 203, 0, 0, 0, 0 });
+        Assert.Equal(-20, v[0], 6);
+        Assert.Equal(203, v[1], 6);
+        Assert.Equal(0, v[2], 6);
+    }
+
     [Fact]
     public void MissingInputs_NoLimit()
     {

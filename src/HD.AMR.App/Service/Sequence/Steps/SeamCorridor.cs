@@ -13,8 +13,23 @@ namespace HD.AMR.App.Service.Sequence.Steps;
 /// <see cref="StartToleranceKey"/> 를 더 준다. 허용 범위 = [−여유, L·(1+피치 배율 허용) + 여유] (피치 방향 −1 이면 뒤집음).
 /// 용접선과 직각 방향은 보지 않는다 — 카메라·레이저 오프셋 때문에 TCP 가 용접선 옆 ~200mm 에 서는 것이 정상이다.</para>
 /// </summary>
-public sealed record SeamCorridor(double[] Origin, double[] Dir, double MinMm, double MaxMm, double LengthMm, string Basis)
+/// <param name="ShiftBase">판정 전에 위치에서 뺄 BASE 벡터 [mm] — depth 카메라 센터 평행이동으로 TCP 가 카메라 시야 중심에서
+/// 비켜 서 있을 때(도면 기준일 때만). 가로 정렬을 하면 이 이동은 용접선과 직각이라 영향이 없지만, 가로 정렬 없이(J6 −180°)
+/// 수평 용접선을 보면 용접선 방향으로 ~200mm 다(실기 2026-12-01 02:42 SM L2-R01C05-2: Peak1 센터링 목표 −272mm 로 거부,
+/// 카메라가 보는 자리는 −69mm).</param>
+public sealed record SeamCorridor(double[] Origin, double[] Dir, double MinMm, double MaxMm, double LengthMm, string Basis,
+    double[]? ShiftBase = null)
 {
+    /// <summary>depth 카메라 센터 평행이동으로 TCP 를 옮긴 BASE 벡터(double[3]) — 이번 실행에서 그 이동을 했으면 있다.</summary>
+    public const string CameraShiftBaseBagKey = "seamCorridor.cameraShiftBase";
+
+    /// <summary>툴 오프셋 이동 <paramref name="toolOffset"/>(자세 <paramref name="pose"/>)의 BASE 병진 벡터.</summary>
+    public static double[] ShiftInBase(double[] pose, double[] toolOffset)
+    {
+        var to = FrameMath.FromFrame(new[] { toolOffset[0], toolOffset[1], toolOffset[2], 0, 0, 0 }, pose);
+        return new[] { to[0] - pose[0], to[1] - pose[1], to[2] - pose[2] };
+    }
+
     public const string EnabledKey = "Sequence.SeamCorridor.Enabled";
     public const string MarginKey = "Sequence.SeamCorridor.MarginMm";
     public const string StartToleranceKey = "Sequence.SeamCorridor.MapToleranceMm";
@@ -39,7 +54,11 @@ public sealed record SeamCorridor(double[] Origin, double[] Dir, double MinMm, d
 
     /// <summary>용접선 방향 좌표 [mm].</summary>
     public double AlongMm(IReadOnlyList<double> p)
-        => (p[0] - Origin[0]) * Dir[0] + (p[1] - Origin[1]) * Dir[1] + (p[2] - Origin[2]) * Dir[2];
+    {
+        double sx = 0, sy = 0, sz = 0;
+        if (ShiftBase is { Length: 3 } sb) (sx, sy, sz) = (sb[0], sb[1], sb[2]);
+        return (p[0] - sx - Origin[0]) * Dir[0] + (p[1] - sy - Origin[1]) * Dir[1] + (p[2] - sz - Origin[2]) * Dir[2];
+    }
 
     /// <summary>위치 <paramref name="p"/>(BASE, [x,y,z,…])가 범위 밖이면 사유, 안이면 null.</summary>
     public string? Check(IReadOnlyList<double> p, string what)
@@ -106,9 +125,14 @@ public sealed record SeamCorridor(double[] Origin, double[] Dir, double MinMm, d
         var dir = context.Bag.TryGetValue(WeldSequenceSupport.SeamDirBaseBagKey, out var sd) && sd is double[] { Length: 3 } v ? v : null;
         var measured = context.Bag.TryGetValue(WeldSequenceSupport.Bead1CenteredPoseBagKey, out var bp) && bp is double[] { Length: 6 } b ? b : null;
         var map = context.Bag.TryGetValue(WeldSequenceSupport.InspectAnchorSeamPointBagKey, out var sp) && sp is double[] { Length: >= 3 } s ? s : null;
-        return Build(dir, LengthOf(context), measured, map, pitchDir,
+        var corridor = Build(dir, LengthOf(context), measured, map, pitchDir,
             Pick(marginRaw, MinMarginMm, MaxMarginMm, DefaultMarginMm),
             Pick(tolRaw, MinMapToleranceMm, MaxMapToleranceMm, DefaultMapToleranceMm));
+        // 점1 실측 기준(비드1 센터링 자세)은 카메라 평행이동이 이미 들어간 TCP 라 그대로 비교한다. 도면 점 기준일 때만 뺀다.
+        if (corridor is not null && measured is null
+            && context.Bag.TryGetValue(CameraShiftBaseBagKey, out var cs) && cs is double[] { Length: 3 } shift)
+            corridor = corridor with { ShiftBase = shift };
+        return corridor;
     }
 
     /// <summary>용접선 길이 [mm] — 묶음 리더면 묶음 첫 시작점 → 점2, 아니면 이 용접선. 모르면 0.</summary>

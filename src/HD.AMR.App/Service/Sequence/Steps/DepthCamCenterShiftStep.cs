@@ -105,6 +105,7 @@ public class DepthCamCenterShiftStep : ISequenceStep
             tool: context.Tool, vel: context.Velocity, ct: ct);
         if (rc != 0)
             return StepResult.Fail($"Depth 카메라 센터 평행이동 실패 (rc={rc}){FairinoErrorCodes.Suffix(rc)}.");
+        context.Bag[SeamCorridor.CameraShiftBaseBagKey] = SeamCorridor.ShiftInBase(anchor, offset);
 
         await Task.Delay(SettleMs, ct);
 

@@ -435,7 +435,10 @@ public class LaserWorkingDistanceStep : ISequenceStep
         // depth 센터 이동을 합쳤으면 ④⁺⁺ 의 안정화(500ms)와 같게 기다린다 — 다음은 depth 영상으로 Peak 를 찾는다.
         await Task.Delay(shift is null ? 300 : 500, ct);
         if (shift is not null)
+        {
             context.Bag[DepthCamCenterShiftStep.MergedShiftBagKey] = new DepthCamCenterShiftStep.MergedShift(shift, DateTime.UtcNow);
+            context.Bag[SeamCorridor.CameraShiftBaseBagKey] = SeamCorridor.ShiftInBase(cur, shift);
+        }
 
         return (true, $" {refSource} 정면 횡복귀(툴 X{dx:+0.0;-0.0}/Y{dy:+0.0;-0.0}/Z{dz:+0.0;-0.0}mm){shiftNote}.");
     }
