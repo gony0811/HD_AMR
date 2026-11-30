@@ -1382,13 +1382,15 @@ internal static class SequenceEntry
     /// 차체에 닿는다 — 높은 곳에서 경유점 앞으로 먼저 나간 뒤 내려간다.</param>
     /// <param name="AlignOnDescent">② 동안 자세를 다음 경유점 자세로 마저 돌린다 — 툴을 수평으로 든 채 1m 넘게 내려오면 J2·J3 가
     /// 펴지는 만큼 J4 가 반대로 돌아(모델상 ≈50°) 손목 한도에 걸린다. 내려오며 경유점 자세로 맞추면 J4 가 경유점 쪽으로만 돈다.</param>
+    /// <param name="StopAboveMm">0 보다 크면 다음 경유점 높이까지 다 내려가지 않고 그보다 이만큼 위에서 멈춘다(중간 높이 하강).</param>
     internal sealed record DescentChainCandidate(double BackMm, double Blend, double TowardTarget, double[] AEnd, double[] BEnd,
-        bool AlignOnDescent = false, double PreMove = 0)
+        bool AlignOnDescent = false, double PreMove = 0, double StopAboveMm = 0)
     {
         public string Label(string targetName) =>
             "하강 경유(" + (PreMove > 0 ? $"먼저 {targetName} 쪽 {PreMove * 100:0}%" : $"뒤 {BackMm:0}mm") + "·" +
             (Blend > 0 ? $"자세 {Blend * 100:0}% {targetName} 쪽" : "자세 유지") +
             (TowardTarget > 0 ? $"·내려가며 {targetName} 쪽 {TowardTarget * 100:0}%" : "·수직 하강") +
+            (StopAboveMm > 0 ? $" {targetName} 위 {StopAboveMm:0}mm 까지" : "") +
             (AlignOnDescent ? "·내려가며 자세 맞춤" : "") + ")";
     }
 
@@ -1428,8 +1430,44 @@ internal static class SequenceEntry
                 }
             }
         }
+
+        // 중간 높이까지만 수직 하강 — 툴을 수평으로 든 채 끝까지 내려가면 J4 가 한도를 넘게 돌고(J2·J3 가 펴지는 만큼),
+        // 자세를 맞추며 내려가면 끝에서 전완이 차체 커버에 붙는다. 반쯤 내려가 거기서 다음 경유점으로 관절 이동하면 둘 다
+        // 피한다(실기 2026-12-01 01:40 SM 맨 위 용접선 정지 자세: 후보 152개 모두 막혀 정지). 끝까지 가는 후보가 모두
+        // 막혔을 때만 보며, 많이 내려가는 쪽부터 본다. 그 뒤 관절 이동은 FindDescentChainAsync 가 같은 기준으로 검증한다.
+        var totalDrop = pose[2] - targetPos[2];
+        foreach (var drop in DescentPartialDropMm)
+        {
+            if (totalDrop - drop < DescentPartialMinAboveTargetMm) continue;
+            var frac = drop / totalDrop;
+            foreach (var b in h > 0.2 ? DescentBackMm : new[] { 0.0 })
+            {
+                var ax = pose[0] + (h > 0.2 ? wallOut[0] / h * b : 0);
+                var ay = pose[1] + (h > 0.2 ? wallOut[1] / h * b : 0);
+                foreach (var blend in blends)
+                {
+                    var rot = blend > 0 ? BlendOrientation(pose, targetPose!, blend) : new[] { pose[3], pose[4], pose[5] };
+                    var a = new[] { ax, ay, pose[2], rot[0], rot[1], rot[2] };
+                    var bz = pose[2] - drop;
+                    if (targetPose is not null)
+                    {
+                        var part = BlendOrientation(a, targetPose, frac);
+                        list.Add(new DescentChainCandidate(b, blend, 0, a, new[] { ax, ay, bz, part[0], part[1], part[2] },
+                            AlignOnDescent: true, StopAboveMm: bz - targetPos[2]));
+                    }
+                    list.Add(new DescentChainCandidate(b, blend, 0, a, new[] { ax, ay, bz, rot[0], rot[1], rot[2] },
+                        StopAboveMm: bz - targetPos[2]));
+                }
+            }
+        }
         return list;
     }
+
+    /// <summary>중간 높이 하강 후보의 하강 거리 [mm] — 많이 내려가는 쪽부터.</summary>
+    internal static readonly double[] DescentPartialDropMm = { 1200, 900, 600 };
+
+    /// <summary>중간 높이 하강은 다음 경유점보다 이만큼 이상 높은 곳에서 멈출 때만 본다 [mm] — 그보다 낮으면 끝까지 가는 후보와 같다.</summary>
+    internal const double DescentPartialMinAboveTargetMm = 200.0;
 
     /// <summary>하강 경유 탐색 결과 — 통과한 후보와 ①·② 끝 관절. ① 이동이 거의 없으면 <see cref="MoveA"/> false.</summary>
     internal sealed record DescentChainPlan(DescentChainCandidate Candidate, double[] JointsA, double[] JointsB, bool MoveA);

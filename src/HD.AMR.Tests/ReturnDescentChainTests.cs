@@ -117,7 +117,12 @@ public class ReturnDescentChainTests(ITestOutputHelper output)
         var pose = new[] { -1000.0, 0, 1200, 0, -90, 0 };          // 면에서 500mm
         var target = new[] { -1400.0, -100, -400 };                // 경유점은 면에서 100mm — 벽 쪽
         var list = SequenceEntry.DescentChainCandidates(pose, wallPoint, outDir, target, null);
-        Assert.All(list, c => Assert.Equal(-400, c.BEnd[2], 6));
+        Assert.All(list.Where(c => c.StopAboveMm == 0), c => Assert.Equal(-400, c.BEnd[2], 6));
+        // 중간 높이 하강 후보는 수직(벽과 나란히)으로만, 경유점보다 200mm 이상 위에서 멈춘다 — 끝까지 가는 후보 뒤에 둔다
+        var partial = list.Where(c => c.StopAboveMm > 0).ToList();
+        Assert.NotEmpty(partial);
+        Assert.All(partial, c => { Assert.Equal(0, c.TowardTarget); Assert.Equal(-400 + c.StopAboveMm, c.BEnd[2], 6); Assert.True(c.StopAboveMm >= 200); });
+        Assert.True(list.FindIndex(c => c.StopAboveMm > 0) > list.FindLastIndex(c => c.StopAboveMm == 0));
         Assert.Contains(list, c => c.TowardTarget == 0);
         // 다가가더라도 면에서 DescentMinWallMm(300) 은 남긴다 — 0.5 면 x −1200(300mm) 로 허용
         Assert.All(list, c => Assert.True(c.BEnd[0] - wallPoint[0] >= SequenceEntry.DescentMinWallMm - 1));
@@ -170,6 +175,31 @@ public class ReturnDescentChainTests(ITestOutputHelper output)
         output.WriteLine($"  ① A=[{F(plan.Candidate.AEnd)}] JA=[{F(plan.JointsA, "0.0")}]");
         output.WriteLine($"  ② B=[{F(plan.Candidate.BEnd)}] JB=[{F(plan.JointsB, "0.0")}]");
         output.WriteLine($"  ③ 작업 준비 위치 관절 이동 [{F(FieldReady, "0.0")}]");
+    }
+
+    // 실기 2026-12-01 01:40 SM 맨 위 가로 용접선(정차 면까지 1594mm) — 카메라 거리 접근 rc=112 실패 뒤 홈 복귀가
+    // 후보 152개 모두 막혀 정지(수직 하강은 J4 회전 한도, 자세 맞춤 하강은 전완 ↔ 전장 커버 21mm). 툴 수평 그대로
+    // 중간 높이까지만 내려간 뒤 작업 준비 위치로 관절 이동하면 커버·면 모두 여유가 있다.
+    private static readonly double[] SmTopJoints = { -30.9, -101.4, 71.0, 30.4, 61.4, -270.0 };
+    private static readonly double[] SmTopWallPoint = { -1189, 149, 1435 };
+    private static readonly double[] SmTopWallOut = { 0.999, -0.039, 0 };
+
+    [Fact]
+    public async Task SM_맨위_정지_자세에서_중간_높이_하강으로_복귀한다()
+    {
+        var fk = Kin.Forward(SmTopJoints, Tool);
+        (double, string) Wall(double[] q) => CobotEnvelope.Default.WallClearance(Kin, q, SmTopWallPoint, SmTopWallOut);
+        string? SelfMargin(double[] q) => SequenceEntry.RetractSelfBlocker(SmTopJoints, q);
+        var readyPose = Kin.Forward(FieldReady, Tool);
+        var rejects = new List<string>();
+        var plan = await SequenceEntry.FindDescentChainAsync(Ik, fk, SmTopJoints, SmTopWallPoint, SmTopWallOut, FieldReady,
+            readyPose.Take(3).ToArray(), readyPose, "작업 준비 위치", Wall, SelfMargin, rejects);
+        foreach (var r in rejects.Take(8)) output.WriteLine("거부 " + r);
+        Assert.NotNull(plan);
+        string F(double[] v, string f = "0") => string.Join(", ", v.Select(x => x.ToString(f)));
+        output.WriteLine($"선택(거부 {rejects.Count}) {plan!.Candidate.Label("작업 준비 위치")}");
+        output.WriteLine($"  ② B=[{F(plan.Candidate.BEnd)}] JB=[{F(plan.JointsB, "0.0")}]");
+        Assert.True(plan.Candidate.BEnd[2] > readyPose[2] + 100, "중간 높이에서 멈춰야 한다");
     }
 
     [Fact]
