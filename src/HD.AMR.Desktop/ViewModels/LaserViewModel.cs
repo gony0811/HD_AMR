@@ -52,6 +52,16 @@ public sealed partial class LaserViewModel : ViewModelBase
     [ObservableProperty] private bool _calApplyOk;
     [ObservableProperty] private bool _calApplying;
     private CancellationTokenSource? _calCts;
+
+    // 구역 평탄도(5점)
+    [ObservableProperty] private double _flatHalfX = 150, _flatHalfY = 150;
+    [ObservableProperty] private int _flatSamples = 10;
+    [ObservableProperty] private double _flatVelPct = 5;
+    [ObservableProperty] private bool _flatRunning;
+    [ObservableProperty] private string? _flatMsg;
+    [ObservableProperty] private bool _flatOk;
+    private CancellationTokenSource? _flatCts;
+    public ObservableCollection<string> FlatLog { get; } = new();
     // TCP 캘리브레이션
     private readonly TcpTouchCalibrator _tcpCal = new();
     [ObservableProperty] private int _tcpModeIndex;          // 0 기준Z 고정, 1 h 고정
@@ -103,7 +113,8 @@ public sealed partial class LaserViewModel : ViewModelBase
     public string TiltRxText => _pose.Rx.ToString("F3"); public string TiltRyText => _pose.Ry.ToString("F3");
     public bool CanCaptureRef => IsConnected && _rawPose.Valid && !CapturingRef && !Applying && !Calibrating;
     public bool CanApply => CobotConnected && ServoOn && PoseValid && !Applying && !Calibrating;
-    public bool CanCalibrate => IsConnected && CobotConnected && ServoOn && PoseValid && !Calibrating && !Applying;
+    public bool CanCalibrate => IsConnected && CobotConnected && ServoOn && PoseValid && !Calibrating && !Applying && !FlatRunning;
+    public bool CanMeasureFlat => IsConnected && CobotConnected && ServoOn && !Calibrating && !Applying && !FlatRunning;
     public bool TcpFixH => TcpModeIndex == 1;
     public int TouchCount => _tcpCal.Touches.Count;
     public bool CanRecordTouch => IsConnected && CobotConnected && PoseValid && !TcpRecording;
@@ -132,6 +143,7 @@ public sealed partial class LaserViewModel : ViewModelBase
         CaptureReferenceCommand.NotifyCanExecuteChanged(); RecordTouchCommand.NotifyCanExecuteChanged();
         CaptureHeadPlaneCommand.NotifyCanExecuteChanged(); WriteTcpToolCommand.NotifyCanExecuteChanged();
         ApplyCalibrationCommand.NotifyCanExecuteChanged();
+        StartRegionFlatnessCommand.NotifyCanExecuteChanged();
     }
 
     private static string FormatHex(byte[]? data)
@@ -225,6 +237,36 @@ public sealed partial class LaserViewModel : ViewModelBase
         finally { Calibrating = false; _calCts.Dispose(); _calCts = null; }
     }
     [RelayCommand] private void AbortCalibration() => _calCts?.Cancel();
+
+    // ── 구역 평탄도(5점 — 로봇이 움직임) ──
+    [RelayCommand(CanExecute = nameof(CanMeasureFlat))]
+    private async Task StartRegionFlatness()
+    {
+        FlatRunning = true; FlatMsg = null; FlatLog.Clear();
+        _flatCts = new CancellationTokenSource();
+        try
+        {
+            var opts = new HD.AMR.App.Service.Inspection.RegionFlatnessOptions
+            {
+                HalfXmm = FlatHalfX, HalfYmm = FlatHalfY, SamplesPerPoint = FlatSamples, VelPct = FlatVelPct,
+            };
+            using var scope = _scopeFactory.CreateScope();
+            var routine = scope.ServiceProvider.GetRequiredService<HD.AMR.App.Service.Inspection.RegionFlatnessRoutine>();
+            var run = await routine.RunAsync(opts, msg => Dispatcher.UIThread.Post(() => FlatLog.Add(msg)), _flatCts.Token);
+            FlatOk = run.Success;
+            FlatMsg = run.Success
+                ? run.Message + (run.CsvPath is { } p ? $" — 기록: {p}" : "")
+                : $"실패: {run.Message}" + (run.ReturnedToStart ? "" : " (시작 자세 복귀 실패)");
+        }
+        catch (Exception ex) { FlatOk = false; FlatMsg = $"예기치 못한 오류: {ex.Message}"; }
+        finally { FlatRunning = false; _flatCts.Dispose(); _flatCts = null; }
+    }
+    [RelayCommand]
+    private async Task AbortRegionFlatness()
+    {
+        _flatCts?.Cancel();
+        try { await _cobot.StopMotionImmediateAsync(); } catch { /* 정지 실패는 무시 — 취소는 이미 전달됨 */ }
+    }
 
     public bool CanApplyCalibration => CalResult is { Success: true } && !Calibrating && !CalApplying;
     partial void OnCalResultChanged(LaserHeadCalibrationResult? value) { CalApplyMsg = null; ApplyCalibrationCommand.NotifyCanExecuteChanged(); }
@@ -369,7 +411,7 @@ public sealed partial class LaserViewModel : ViewModelBase
         await scope.ServiceProvider.GetRequiredService<ParameterService>().SetDoubleAsync(key, v, desc);
     }
 
-    public override void Dispose() { base.Dispose(); _calCts?.Cancel(); _applyCts?.Cancel(); }
+    public override void Dispose() { base.Dispose(); _calCts?.Cancel(); _applyCts?.Cancel(); _flatCts?.Cancel(); }
 }
 
 /// <summary>채널 측정 행(제자리 갱신).</summary>

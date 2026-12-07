@@ -1,0 +1,128 @@
+using HD.AMR.App.Service.Inspection;
+
+namespace HD.AMR.Tests;
+
+public class RegionFlatnessTests
+{
+    private static readonly (double X, double Y)[] Heads = { (22.62, -152.79), (4.99, -119.05), (-14.91, -151.02) };
+
+    /// <summary>면 함수와 채널 영점 차를 주고 5자리 측정점을 만든다(빔 = 툴 −Z, TCP 는 기준 평면 위).</summary>
+    private static List<RegionFlatnessObs> Make(Func<double, double, double> depth, double[] bias, double half = 150)
+    {
+        var obs = new List<RegionFlatnessObs>();
+        var offsets = RegionFlatnessRoutine.Offsets(half, half);
+        for (int k = 0; k < 5; k++)
+        {
+            var rel = new[] { offsets[k].X, offsets[k].Y, 0.0, 0, 0, 0 };
+            var dist = new double?[3];
+            for (int ch = 0; ch < 3; ch++)
+                dist[ch] = depth(rel[0] + Heads[ch].X, rel[1] + Heads[ch].Y) + bias[ch];
+            obs.AddRange(RegionFlatnessRoutine.ToObs(k, rel, Heads, dist, beamAlongPlusZ: false));
+        }
+        return obs;
+    }
+
+    [Fact]
+    public void TiltedPlaneWithChannelBias_IsFlat()
+    {
+        // 기울어진 평면 + 채널마다 다른 영점 → 굴곡 없음.
+        var r = RegionFlatnessAnalyzer.Analyze(Make((x, y) => 400 + 0.01 * x - 0.02 * y, new[] { 0.0, 0.8, -0.5 }));
+        Assert.True(r.Valid);
+        Assert.Equal(0.0, r.PvMm, 6);
+        Assert.Equal(0.0, r.RmsMm, 6);
+        Assert.Equal(Math.Atan(0.01) * 180 / Math.PI, r.TiltXDeg, 6);
+        Assert.Equal(Math.Atan(-0.02) * 180 / Math.PI, r.TiltYDeg, 6);
+        Assert.Equal(0.8, r.ChannelBiasMm[1], 6);
+        Assert.Equal(-0.5, r.ChannelBiasMm[2], 6);
+    }
+
+    [Fact]
+    public void BowlShape_ShowsCenterDeeperThanCorners()
+    {
+        // 가운데가 들어간 면(오목): 깊이 = 400 + 1mm·(1 − r²/R²) 꼴 — 중앙이 모서리보다 멀다.
+        var r = RegionFlatnessAnalyzer.Analyze(Make((x, y) => 400 + 1.0 - (x * x + y * y) / (300.0 * 300.0), new double[3]));
+        Assert.True(r.Valid);
+        Assert.True(r.PvMm > 0.1);
+        Assert.True(r.CenterMinusCornersMm > 0.05, $"가운데−모서리 {r.CenterMinusCornersMm}");
+        Assert.Equal(5, r.PositionDeviationMm.Count);
+        // 자리별 편차 가운데 중앙이 가장 크다(가장 들어감).
+        Assert.Equal(r.PositionDeviationMm.Max(), r.PositionDeviationMm[0], 9);
+    }
+
+    [Fact]
+    public void BumpAtOneCorner_ShowsUpThere()
+    {
+        // (+X,+Y) 모서리 근처만 0.6mm 튀어나옴(가까움 = 깊이 감소).
+        var r = RegionFlatnessAnalyzer.Analyze(Make((x, y) => 400 - (x > 100 && y > -60 ? 0.6 : 0.0), new double[3]));
+        Assert.True(r.Valid);
+        Assert.True(r.PvMm > 0.3);
+        Assert.Equal(r.PositionDeviationMm.Min(), r.PositionDeviationMm[1], 9);   // 자리 1 = +X+Y 가 가장 나옴
+    }
+
+    [Fact]
+    public void ToObs_CompensatesTcpDepthAndSkipsInvalidChannels()
+    {
+        // 빔 −Z: TCP 가 툴 +Z 로 2mm 물러나면 거리가 2mm 늘어 보인다 → 깊이는 그만큼 빼서 같아야 한다.
+        var atPlane = RegionFlatnessRoutine.ToObs(0, new[] { 0.0, 0, 0, 0, 0, 0 }, Heads, new double?[] { 400, null, 401 }, false).ToList();
+        var backed = RegionFlatnessRoutine.ToObs(0, new[] { 0.0, 0, 2.0, 0, 0, 0 }, Heads, new double?[] { 402, null, 403 }, false).ToList();
+        Assert.Equal(2, atPlane.Count);
+        Assert.Equal(new[] { 1, 3 }, atPlane.Select(o => o.Channel));
+        Assert.Equal(atPlane[0].Depth, backed[0].Depth, 9);
+        Assert.Equal(atPlane[1].Depth, backed[1].Depth, 9);
+        // 빔 +Z 면 부호가 반대.
+        var plus = RegionFlatnessRoutine.ToObs(0, new[] { 0.0, 0, 2.0, 0, 0, 0 }, Heads, new double?[] { 398, null, 399 }, true).ToList();
+        Assert.Equal(400.0, plus[0].Depth, 9);
+        Assert.Equal(22.62, atPlane[0].X, 9);
+        Assert.Equal(-152.79, atPlane[0].Y, 9);
+    }
+
+    [Fact]
+    public void TooFewPositionsOrDegenerate_IsInvalid()
+    {
+        var three = Make((x, y) => 400, new double[3]).Where(o => o.Position < 3).ToList();
+        Assert.False(RegionFlatnessAnalyzer.Analyze(three).Valid);
+        Assert.False(RegionFlatnessAnalyzer.Analyze(Array.Empty<RegionFlatnessObs>()).Valid);
+        var nan = Make((x, y) => 400, new double[3]);
+        nan[0] = nan[0] with { Depth = double.NaN };
+        Assert.False(RegionFlatnessAnalyzer.Analyze(nan).Valid);
+    }
+
+    [Fact]
+    public void OneChannelMissing_StillWorks()
+    {
+        var obs = Make((x, y) => 400 + 0.005 * x, new[] { 0.0, 0.3, 0.0 }).Where(o => o.Channel != 3).ToList();
+        var r = RegionFlatnessAnalyzer.Analyze(obs);
+        Assert.True(r.Valid);
+        Assert.Equal(0.0, r.PvMm, 6);
+        Assert.Equal(2, r.ChannelBiasMm.Count);
+    }
+
+    [Fact]
+    public void Offsets_AreCenterFourCornersCenter()
+    {
+        var o = RegionFlatnessRoutine.Offsets(150, 100);
+        Assert.Equal(6, o.Count);
+        Assert.Equal((0.0, 0.0), o[0]);
+        Assert.Equal((0.0, 0.0), o[5]);
+        Assert.Equal(new[] { (150.0, 100.0), (150.0, -100.0), (-150.0, -100.0), (-150.0, 100.0) }, o.Skip(1).Take(4));
+    }
+
+    [Fact]
+    public void CenterRepeat_IsLargestChannelDifference()
+    {
+        Assert.Equal(0.12, RegionFlatnessRoutine.CenterRepeat(new double?[] { 400, 401, null }, new double?[] { 400.05, 400.88, 399 })!.Value, 9);
+        Assert.Null(RegionFlatnessRoutine.CenterRepeat(null, new double?[] { 1, 2, 3 }));
+        Assert.Null(RegionFlatnessRoutine.CenterRepeat(new double?[] { null, null, null }, new double?[] { 1, 2, 3 }));
+    }
+
+    [Fact]
+    public void CsvLine_MatchesHeader()
+    {
+        var r = RegionFlatnessAnalyzer.Analyze(Make((x, y) => 400 + 1.0 - (x * x + y * y) / 90000.0, new[] { 0.0, 0.2, -0.1 }));
+        var line = RegionFlatnessRoutine.FormatCsvLine(new DateTime(2026, 12, 7, 11, 0, 0), (150, 150, 10),
+            new[] { -1400.0, 650, 720, 90, 0, 90 }, r, 0.03, 15, "a,b");
+        Assert.Equal(RegionFlatnessRoutine.CsvHeader.Split(',').Length, line.Split(',').Length);
+        Assert.StartsWith("2026-12-07,11:00:00.000,150,150,10,", line);
+        Assert.EndsWith("a;b", line);
+    }
+}

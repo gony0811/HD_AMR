@@ -64,6 +64,7 @@ builder.Services.AddSingleton<LaserDisplacementSensorService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LaserDisplacementSensorService>());
 // 헤드 XY 오프셋 틸트 응답 캘리브레이션 — /laser 페이지에서 실행하는 무상태 루틴.
 builder.Services.AddTransient<LaserHeadCalibrationRoutine>();
+builder.Services.AddTransient<HD.AMR.App.Service.Inspection.RegionFlatnessRoutine>();
 
 // 평탄 중심 정렬 — 카메라 페이지와 FlatSurfaceAlignStep 이 공유하는 무상태 루틴.
 builder.Services.AddTransient<FlatSurfaceCenteringService>();

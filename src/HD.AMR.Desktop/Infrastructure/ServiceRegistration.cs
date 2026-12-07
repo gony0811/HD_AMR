@@ -83,6 +83,8 @@ internal static class ServiceRegistration
         services.AddSingleton<HD.AMR.App.Service.Inspection.WallFlatnessService>();
         // 헤드 XY 오프셋 틸트 응답 캘리브레이션 — Laser 페이지에서 실행하는 무상태 루틴.
         services.AddTransient<LaserHeadCalibrationRoutine>();
+        // 구역 평탄도(5점) — Laser 페이지에서 실행. 중앙·모서리 4곳을 재서 평면에서 벗어난 양을 낸다.
+        services.AddTransient<HD.AMR.App.Service.Inspection.RegionFlatnessRoutine>();
 
         // ── 시퀀스 그래프 지원 서비스 ───────────────────────────────
         // 평탄 중심 정렬(무상태 루틴) — 카메라 페이지/FlatSurfaceAlignStep 공유.
