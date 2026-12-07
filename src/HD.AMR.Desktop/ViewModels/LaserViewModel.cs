@@ -54,7 +54,8 @@ public sealed partial class LaserViewModel : ViewModelBase
     private CancellationTokenSource? _calCts;
 
     // 구역 평탄도(5점)
-    [ObservableProperty] private double _flatHalfX = 150, _flatHalfY = 150;
+    [ObservableProperty] private double _flatP1X = 150, _flatP1Y = 150, _flatP2X = 150, _flatP2Y = -150;
+    [ObservableProperty] private double _flatP3X = -150, _flatP3Y = -150, _flatP4X = -150, _flatP4Y = 150;
     [ObservableProperty] private int _flatSamples = 10;
     [ObservableProperty] private double _flatVelPct = 5;
     [ObservableProperty] private bool _flatRunning;
@@ -248,7 +249,8 @@ public sealed partial class LaserViewModel : ViewModelBase
         {
             var opts = new HD.AMR.App.Service.Inspection.RegionFlatnessOptions
             {
-                HalfXmm = FlatHalfX, HalfYmm = FlatHalfY, SamplesPerPoint = FlatSamples, VelPct = FlatVelPct,
+                Points = new[] { (FlatP1X, FlatP1Y), (FlatP2X, FlatP2Y), (FlatP3X, FlatP3Y), (FlatP4X, FlatP4Y) },
+                SamplesPerPoint = FlatSamples, VelPct = FlatVelPct,
             };
             using var scope = _scopeFactory.CreateScope();
             var routine = scope.ServiceProvider.GetRequiredService<HD.AMR.App.Service.Inspection.RegionFlatnessRoutine>();

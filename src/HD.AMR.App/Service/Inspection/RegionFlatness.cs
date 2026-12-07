@@ -143,10 +143,11 @@ public static class RegionFlatnessAnalyzer
 /// <summary>구역 평탄도 측정 옵션.</summary>
 public sealed class RegionFlatnessOptions
 {
-    /// <summary>중앙에서 모서리까지 툴 X 방향 거리(mm).</summary>
-    public double HalfXmm { get; set; } = 150;
-    /// <summary>중앙에서 모서리까지 툴 Y 방향 거리(mm).</summary>
-    public double HalfYmm { get; set; } = 150;
+    /// <summary>
+    /// 잴 자리들 — 시작 자세(중앙)에서 툴 X·Y 로 옮길 거리(mm). 시작 자세 자체는 늘 맨 처음과 맨 끝에 잰다.
+    /// 비우면 ±150mm 네 모서리.
+    /// </summary>
+    public IReadOnlyList<(double X, double Y)> Points { get; set; } = RegionFlatnessRoutine.Corners(150, 150);
     public int SamplesPerPoint { get; set; } = 10;
     public int SampleIntervalMs { get; set; } = 100;
     public int SettleMs { get; set; } = 500;
@@ -184,10 +185,15 @@ public sealed record RegionFlatnessRun(
 public sealed class RegionFlatnessRoutine
 {
     public const string CsvHeader =
-        "date,time,halfXmm,halfYmm,samples,pvMm,rmsMm,positionPvMm,centerMinusCornersMm,tiltXDeg,tiltYDeg,centerRepeatMm," +
-        "devCenter,devPP,devPM,devMM,devMP,biasCh2,biasCh3,points,anchorX,anchorY,anchorZ,anchorRx,anchorRy,anchorRz,note";
+        "date,time,samples,pvMm,rmsMm,positionPvMm,centerMinusOthersMm,tiltXDeg,tiltYDeg,centerRepeatMm," +
+        "devCenter,p1X,p1Y,dev1,p2X,p2Y,dev2,p3X,p3Y,dev3,p4X,p4Y,dev4," +
+        "biasCh2,biasCh3,points,anchorX,anchorY,anchorZ,anchorRx,anchorRy,anchorRz,note";
 
-    private static readonly string[] Names = { "중앙", "+X+Y", "+X−Y", "−X−Y", "−X+Y" };
+    /// <summary>한 번에 잴 수 있는 자리 수(시작 자세 제외).</summary>
+    public const int MaxPoints = 4;
+
+    /// <summary>자리 하나의 이동 한계(mm) — 입력 실수로 멀리 가지 않게 막는다.</summary>
+    public const double MaxOffsetMm = 400;
 
     private readonly CobotService _cobot;
     private readonly LaserDisplacementSensorService _laser;
@@ -202,11 +208,36 @@ public sealed class RegionFlatnessRoutine
         _dir = Path.Combine(SqliteConnectionResolver.AppDataDirectory, "logs");
     }
 
-    /// <summary>측정 자리(툴 X/Y 오프셋, mm) — 중앙, 모서리 네 곳(한 바퀴), 다시 중앙.</summary>
-    public static IReadOnlyList<(double X, double Y)> Offsets(double halfX, double halfY) => new[]
+    /// <summary>±<paramref name="halfX"/>·±<paramref name="halfY"/> 네 모서리(한 바퀴 순서).</summary>
+    public static IReadOnlyList<(double X, double Y)> Corners(double halfX, double halfY) => new[]
     {
-        (0.0, 0.0), (halfX, halfY), (halfX, -halfY), (-halfX, -halfY), (-halfX, halfY), (0.0, 0.0),
+        (halfX, halfY), (halfX, -halfY), (-halfX, -halfY), (-halfX, halfY),
     };
+
+    /// <summary>측정 순서(툴 X/Y 오프셋, mm) — 시작 자세, 입력한 자리들, 다시 시작 자세.</summary>
+    public static IReadOnlyList<(double X, double Y)> Offsets(IReadOnlyList<(double X, double Y)> points)
+    {
+        var list = new List<(double, double)>(points.Count + 2) { (0.0, 0.0) };
+        list.AddRange(points);
+        list.Add((0.0, 0.0));
+        return list;
+    }
+
+    /// <summary>입력한 자리 검사 — 문제가 있으면 사유, 없으면 null.</summary>
+    public static string? ValidatePoints(IReadOnlyList<(double X, double Y)> points)
+    {
+        if (points.Count < RegionFlatnessAnalyzer.MinPositions - 1)
+            return $"자리를 {RegionFlatnessAnalyzer.MinPositions - 1}곳 이상 입력하세요(시작 자세 포함 {RegionFlatnessAnalyzer.MinPositions}곳 이상 필요).";
+        if (points.Count > MaxPoints) return $"자리는 {MaxPoints}곳까지입니다.";
+        for (int i = 0; i < points.Count; i++)
+        {
+            var (x, y) = points[i];
+            if (!double.IsFinite(x) || !double.IsFinite(y)) return $"점{i + 1} 값이 숫자가 아닙니다.";
+            if (Math.Abs(x) > MaxOffsetMm || Math.Abs(y) > MaxOffsetMm) return $"점{i + 1} ({x:0}, {y:0}) 이 한계 ±{MaxOffsetMm:0}mm 를 넘습니다.";
+            if (Math.Abs(x) < 1 && Math.Abs(y) < 1) return $"점{i + 1} 이 시작 자세와 같습니다.";
+        }
+        return null;
+    }
 
     /// <summary>
     /// 한 자리의 레이저 점들 → 측정점. <paramref name="rel"/> = 기준 자세 툴 좌표에서 본 지금 TCP 위치(mm),
@@ -223,7 +254,10 @@ public sealed class RegionFlatnessRoutine
 
     public async Task<RegionFlatnessRun> RunAsync(RegionFlatnessOptions options, Action<string>? progress, CancellationToken ct)
     {
-        double hx = Math.Clamp(options.HalfXmm, 20, 400), hy = Math.Clamp(options.HalfYmm, 20, 400);
+        var points = options.Points ?? Corners(150, 150);
+        if (ValidatePoints(points) is { } bad) return RegionFlatnessRun.Fail(bad);
+        var names = new List<string> { "시작 자세" };
+        names.AddRange(points.Select((p, i) => $"점{i + 1}({p.X:+0;-0;0}, {p.Y:+0;-0;0})"));
         int samples = Math.Clamp(options.SamplesPerPoint, 3, 50);
         int intervalMs = Math.Max(50, options.SampleIntervalMs);
         int settleMs = Math.Max(100, options.SettleMs);
@@ -252,14 +286,14 @@ public sealed class RegionFlatnessRoutine
         try
         {
             anchor = await _cobot.Rpc.GetTcpPoseInBaseAsync(tool, ct);
-            Report($"시작 — 기준 자세 [{anchor[0]:0.0}, {anchor[1]:0.0}, {anchor[2]:0.0}], 툴 X ±{hx:0}mm · Y ±{hy:0}mm, 자리당 {samples}회, 속도 {vel:0}%");
-            var offsets = Offsets(hx, hy);
+            Report($"시작 — 기준 자세 [{anchor[0]:0.0}, {anchor[1]:0.0}, {anchor[2]:0.0}], 자리 {string.Join(" ", names.Skip(1))} (툴 X, Y mm), 자리당 {samples}회, 속도 {vel:0}%. 정렬·거리 조정은 하지 않고 지금 자세 그대로 잽니다.");
+            var offsets = Offsets(points);
             for (int k = 0; k < offsets.Count; k++)
             {
                 ct.ThrowIfCancellationRequested();
                 var (ox, oy) = offsets[k];
                 bool repeat = k == offsets.Count - 1;
-                string name = repeat ? "중앙(재측정)" : Names[k];
+                string name = repeat ? "시작 자세(재측정)" : names[k];
                 if (k > 0)
                 {
                     away = !repeat;
@@ -325,23 +359,23 @@ public sealed class RegionFlatnessRoutine
         if (!result.Valid)
         {
             Report($"계산 불가 — {result.Reason}");
-            return new RegionFlatnessRun(false, result.Reason ?? "계산 불가", result, Names, null, returned, null);
+            return new RegionFlatnessRun(false, result.Reason ?? "계산 불가", result, names, null, returned, null);
         }
 
         double? repeatMm = CenterRepeat(centerFirst, centerLast);
         var summary =
             $"평탄도 P-V {result.PvMm:0.000}mm (RMS {result.RmsMm:0.000}mm, 자리별 P-V {result.PositionPvMm:0.000}mm), " +
-            $"가운데−모서리 {(result.CenterMinusCornersMm is { } cm ? cm.ToString("+0.000;-0.000", CultureInfo.InvariantCulture) : "—")}mm, " +
+            $"시작 자세−나머지 {(result.CenterMinusCornersMm is { } cm ? cm.ToString("+0.000;-0.000", CultureInfo.InvariantCulture) : "—")}mm, " +
             $"면 기울기 X {result.TiltXDeg:+0.000;-0.000}° · Y {result.TiltYDeg:+0.000;-0.000}°, " +
-            $"중앙 재측정 차이 {(repeatMm is { } rp ? rp.ToString("0.000", CultureInfo.InvariantCulture) : "—")}mm";
+            $"시작 자세 재측정 차이 {(repeatMm is { } rp ? rp.ToString("0.000", CultureInfo.InvariantCulture) : "—")}mm";
         Report("결과 — " + summary);
         Report("자리별 편차(+ = 들어감): " + string.Join(", ",
-            result.PositionDeviationMm.Select((v, i) => $"{Names[Math.Min(i, Names.Length - 1)]} {v:+0.000;-0.000}")));
+            result.PositionDeviationMm.Select((v, i) => $"{names[Math.Min(i, names.Count - 1)]} {v:+0.000;-0.000}")));
 
         string? csv = null;
-        try { csv = AppendCsv(options: (hx, hy, samples), anchor!, result, repeatMm, obs.Count); }
+        try { csv = AppendCsv(points, samples, anchor!, result, repeatMm, obs.Count); }
         catch (Exception ex) { _logger.LogWarning(ex, "[구역 평탄도] CSV 기록 실패"); }
-        return new RegionFlatnessRun(true, summary, result, Names, repeatMm, returned, csv);
+        return new RegionFlatnessRun(true, summary, result, names, repeatMm, returned, csv);
 
         static string Fmt(double? v) => v is { } x ? x.ToString("0.000", CultureInfo.InvariantCulture) : "—";
     }
@@ -358,21 +392,26 @@ public sealed class RegionFlatnessRoutine
     }
 
     /// <summary>CSV 한 줄(<see cref="CsvHeader"/> 순서).</summary>
-    public static string FormatCsvLine(DateTime now, (double HalfX, double HalfY, int Samples) options, double[] anchor,
+    public static string FormatCsvLine(DateTime now, IReadOnlyList<(double X, double Y)> offsets, int samples, double[] anchor,
         RegionFlatnessResult r, double? centerRepeatMm, int points, string? note = null)
     {
         var ci = CultureInfo.InvariantCulture;
         var sb = new StringBuilder(256);
         sb.Append(now.ToString("yyyy-MM-dd", ci)).Append(',').Append(now.ToString("HH:mm:ss.fff", ci))
-          .Append(',').Append(options.HalfX.ToString("0.#", ci)).Append(',').Append(options.HalfY.ToString("0.#", ci))
-          .Append(',').Append(options.Samples.ToString(ci))
+          .Append(',').Append(samples.ToString(ci))
           .Append(',').Append(r.PvMm.ToString("0.000", ci)).Append(',').Append(r.RmsMm.ToString("0.000", ci))
           .Append(',').Append(r.PositionPvMm.ToString("0.000", ci))
           .Append(',').Append(r.CenterMinusCornersMm is { } cm ? cm.ToString("0.000", ci) : "")
           .Append(',').Append(r.TiltXDeg.ToString("0.0000", ci)).Append(',').Append(r.TiltYDeg.ToString("0.0000", ci))
           .Append(',').Append(centerRepeatMm is { } rp ? rp.ToString("0.000", ci) : "");
-        for (int i = 0; i < 5; i++)
-            sb.Append(',').Append(i < r.PositionDeviationMm.Count ? r.PositionDeviationMm[i].ToString("0.000", ci) : "");
+        sb.Append(',').Append(r.PositionDeviationMm.Count > 0 ? r.PositionDeviationMm[0].ToString("0.000", ci) : "");
+        for (int i = 0; i < MaxPoints; i++)
+        {
+            bool has = i < offsets.Count;
+            sb.Append(',').Append(has ? offsets[i].X.ToString("0.#", ci) : "")
+              .Append(',').Append(has ? offsets[i].Y.ToString("0.#", ci) : "")
+              .Append(',').Append(has && i + 1 < r.PositionDeviationMm.Count ? r.PositionDeviationMm[i + 1].ToString("0.000", ci) : "");
+        }
         for (int i = 1; i <= 2; i++)
             sb.Append(',').Append(i < r.ChannelBiasMm.Count ? r.ChannelBiasMm[i].ToString("0.000", ci) : "");
         sb.Append(',').Append(points.ToString(ci));
@@ -381,7 +420,7 @@ public sealed class RegionFlatnessRoutine
         return sb.ToString();
     }
 
-    private string AppendCsv((double, double, int) options, double[] anchor, RegionFlatnessResult r, double? repeatMm, int points)
+    private string AppendCsv(IReadOnlyList<(double X, double Y)> offsets, int samples, double[] anchor, RegionFlatnessResult r, double? repeatMm, int points)
     {
         var now = DateTime.Now;
         Directory.CreateDirectory(_dir);
@@ -390,7 +429,7 @@ public sealed class RegionFlatnessRoutine
         using var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         using var w = new StreamWriter(fs, new UTF8Encoding(false));
         if (isNew) w.WriteLine(CsvHeader);
-        w.WriteLine(FormatCsvLine(now, options, anchor, r, repeatMm, points));
+        w.WriteLine(FormatCsvLine(now, offsets, samples, anchor, r, repeatMm, points));
         return path;
     }
 }

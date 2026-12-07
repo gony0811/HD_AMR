@@ -10,7 +10,7 @@ public class RegionFlatnessTests
     private static List<RegionFlatnessObs> Make(Func<double, double, double> depth, double[] bias, double half = 150)
     {
         var obs = new List<RegionFlatnessObs>();
-        var offsets = RegionFlatnessRoutine.Offsets(half, half);
+        var offsets = RegionFlatnessRoutine.Offsets(RegionFlatnessRoutine.Corners(half, half));
         for (int k = 0; k < 5; k++)
         {
             var rel = new[] { offsets[k].X, offsets[k].Y, 0.0, 0, 0, 0 };
@@ -98,9 +98,9 @@ public class RegionFlatnessTests
     }
 
     [Fact]
-    public void Offsets_AreCenterFourCornersCenter()
+    public void Offsets_AreStartPointsStart()
     {
-        var o = RegionFlatnessRoutine.Offsets(150, 100);
+        var o = RegionFlatnessRoutine.Offsets(RegionFlatnessRoutine.Corners(150, 100));
         Assert.Equal(6, o.Count);
         Assert.Equal((0.0, 0.0), o[0]);
         Assert.Equal((0.0, 0.0), o[5]);
@@ -119,10 +119,45 @@ public class RegionFlatnessTests
     public void CsvLine_MatchesHeader()
     {
         var r = RegionFlatnessAnalyzer.Analyze(Make((x, y) => 400 + 1.0 - (x * x + y * y) / 90000.0, new[] { 0.0, 0.2, -0.1 }));
-        var line = RegionFlatnessRoutine.FormatCsvLine(new DateTime(2026, 12, 7, 11, 0, 0), (150, 150, 10),
+        var line = RegionFlatnessRoutine.FormatCsvLine(new DateTime(2026, 12, 7, 11, 0, 0), RegionFlatnessRoutine.Corners(150, 150), 10,
             new[] { -1400.0, 650, 720, 90, 0, 90 }, r, 0.03, 15, "a,b");
-        Assert.Equal(RegionFlatnessRoutine.CsvHeader.Split(',').Length, line.Split(',').Length);
-        Assert.StartsWith("2026-12-07,11:00:00.000,150,150,10,", line);
+        var cols = line.Split(',');
+        var head = RegionFlatnessRoutine.CsvHeader.Split(',');
+        Assert.Equal(head.Length, cols.Length);
+        Assert.StartsWith("2026-12-07,11:00:00.000,10,", line);
+        Assert.Equal("150", cols[Array.IndexOf(head, "p1X")]);
+        Assert.Equal("-150", cols[Array.IndexOf(head, "p2Y")]);
         Assert.EndsWith("a;b", line);
+    }
+
+    [Fact]
+    public void ArbitraryPoints_WorkLikeCorners()
+    {
+        // 한쪽으로 치우친 네 자리(시작 자세가 구역 가운데가 아닐 때) — 기울어진 평면이면 굴곡 0.
+        var pts = new[] { (40.0, 60.0), (260.0, 30.0), (250.0, -180.0), (30.0, -200.0) };
+        Assert.Null(RegionFlatnessRoutine.ValidatePoints(pts));
+        var obs = new List<RegionFlatnessObs>();
+        var offsets = RegionFlatnessRoutine.Offsets(pts);
+        Assert.Equal(6, offsets.Count);
+        for (int k = 0; k < 5; k++)
+        {
+            var rel = new[] { offsets[k].X, offsets[k].Y, 0.0, 0, 0, 0 };
+            var dist = new double?[3];
+            for (int ch = 0; ch < 3; ch++) dist[ch] = 380 + 0.004 * (rel[0] + Heads[ch].X) + 0.011 * (rel[1] + Heads[ch].Y) + ch * 0.2;
+            obs.AddRange(RegionFlatnessRoutine.ToObs(k, rel, Heads, dist, false));
+        }
+        var r = RegionFlatnessAnalyzer.Analyze(obs);
+        Assert.True(r.Valid);
+        Assert.Equal(0.0, r.PvMm, 6);
+    }
+
+    [Fact]
+    public void ValidatePoints_RejectsBadInput()
+    {
+        Assert.NotNull(RegionFlatnessRoutine.ValidatePoints(new[] { (10.0, 0.0), (0.0, 10.0) }));                       // 너무 적음
+        Assert.NotNull(RegionFlatnessRoutine.ValidatePoints(new[] { (10.0, 0.0), (0.0, 10.0), (0.0, 0.0), (5.0, 5.0) })); // 시작 자세와 같음
+        Assert.NotNull(RegionFlatnessRoutine.ValidatePoints(new[] { (500.0, 0.0), (0.0, 10.0), (20.0, 0.0) }));           // 한계 초과
+        Assert.NotNull(RegionFlatnessRoutine.ValidatePoints(new[] { (double.NaN, 0.0), (0.0, 10.0), (20.0, 0.0) }));
+        Assert.Null(RegionFlatnessRoutine.ValidatePoints(new[] { (100.0, 0.0), (0.0, 100.0), (-100.0, 0.0) }));           // 3곳도 가능
     }
 }

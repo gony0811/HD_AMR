@@ -204,12 +204,20 @@
                     </Expander>
 
                     <!-- 구역 평탄도 (5점) -->
-                    <Expander Header="구역 평탄도 (중앙 + 모서리 4곳 — 로봇이 움직입니다)">
+                    <Expander Header="구역 평탄도 (지금 자세 + 입력한 4점 — 로봇이 움직입니다)">
                         <StackPanel Spacing="6" Margin="0,6,0,0">
-                            <TextBlock Classes="hint" TextWrapping="Wrap" Text="평탄면 정렬과 거리 조정을 마친 자리에서 실행하세요. 지금 자세를 중앙으로 삼아 툴 자세를 그대로 둔 채 툴 X·Y 로 옮겨 가며 중앙 → 모서리 4곳 → 중앙을 재고, 모은 점들을 평면 하나에 맞춰 벗어난 양을 냅니다. 다섯 자리의 레이저가 모두 평평한 면에 놓이도록 거리를 정하세요(주름·비드에 걸리면 그대로 굴곡으로 잡힙니다). 끝나면 시작 자세로 돌아옵니다. 결과는 로그 폴더의 region-flatness-날짜.csv 에 남습니다." />
+                            <TextBlock Classes="hint" TextWrapping="Wrap" Text="정렬이나 거리 조정 없이 지금 자세 그대로 잽니다. 지금 자세를 시작점으로 삼아 툴 자세를 유지한 채, 아래에 넣은 툴 X·Y 거리만큼 옮겨 가며 시작점 → 점1 → 점2 → 점3 → 점4 → 시작점을 재고, 모은 점들을 평면 하나에 맞춰 벗어난 양을 냅니다. 레이저가 주름·비드에 걸리면 그대로 굴곡으로 잡히니 평평한 자리를 넣으세요. 끝나면 시작 자세로 돌아옵니다. 결과는 로그와 로그 폴더의 region-flatness-날짜.csv 에 남습니다." />
                             <WrapPanel>
-                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="툴 X ±(mm)" /><NumericUpDown Value="{Binding FlatHalfX}" Minimum="20" Maximum="400" Increment="10" FormatString="0" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
-                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="툴 Y ±(mm)" /><NumericUpDown Value="{Binding FlatHalfY}" Minimum="20" Maximum="400" Increment="10" FormatString="0" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점1 X(mm)" /><NumericUpDown Value="{Binding FlatP1X}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점1 Y(mm)" /><NumericUpDown Value="{Binding FlatP1Y}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점2 X(mm)" /><NumericUpDown Value="{Binding FlatP2X}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점2 Y(mm)" /><NumericUpDown Value="{Binding FlatP2Y}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점3 X(mm)" /><NumericUpDown Value="{Binding FlatP3X}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점3 Y(mm)" /><NumericUpDown Value="{Binding FlatP3Y}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점4 X(mm)" /><NumericUpDown Value="{Binding FlatP4X}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                                <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점4 Y(mm)" /><NumericUpDown Value="{Binding FlatP4Y}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
+                            </WrapPanel>
+                            <WrapPanel>
                                 <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="샘플" /><NumericUpDown Value="{Binding FlatSamples}" Minimum="3" Maximum="50" Increment="1" FormatString="0" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
                                 <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="속도(%)" /><NumericUpDown Value="{Binding FlatVelPct}" Minimum="1" Maximum="30" Increment="1" FormatString="0" IsEnabled="{Binding !FlatRunning}" /></StackPanel>
                             </WrapPanel>
