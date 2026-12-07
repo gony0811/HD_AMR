@@ -204,8 +204,18 @@
                     </Expander>
 
                     <!-- 구역 평탄도 (5점) -->
-                    <Expander Header="구역 평탄도 (지금 자세 + 입력한 4점 — 로봇이 움직입니다)">
+                    <Expander Header="구역 평탄도 (직접 옮기며 자리마다 측정 / 자동 이동)">
                         <StackPanel Spacing="6" Margin="0,6,0,0">
+                            <TextBlock FontWeight="SemiBold" Text="① 직접 옮기며 측정 (로봇은 움직이지 않습니다)" />
+                            <TextBlock Classes="hint" TextWrapping="Wrap" Text="코봇을 직접(티치펜던트·웹 UI) 재고 싶은 자리로 옮긴 뒤 '지금 자리 측정'을 누릅니다. 자리마다 반복해 4자리 이상 모이면 '평탄도 계산'을 누르세요. 그때의 코봇 위치를 읽어 계산하므로 어느 방향으로 얼마나 옮기든 상관없습니다. 다만 자리들이 한 줄로 늘어서면 계산이 안 되니 사각형처럼 벌려 주세요. 결과는 로그와 region-flatness-날짜.csv 에 남습니다." />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Button Content="지금 자리 측정" Classes="accent" Command="{Binding MeasureFlatPointCommand}" />
+                                <Button Content="평탄도 계산" Command="{Binding ComputeFlatManualCommand}" />
+                                <Button Content="지우고 새로" Command="{Binding ClearFlatManualCommand}" IsEnabled="{Binding !FlatRunning}" />
+                                <TextBlock Classes="axis" VerticalAlignment="Center" Text="{Binding FlatManualCountText}" />
+                            </StackPanel>
+                            <Separator Margin="0,6" />
+                            <TextBlock FontWeight="SemiBold" Text="② 자동 이동 (툴 X·Y 입력 — 로봇이 움직입니다)" />
                             <TextBlock Classes="hint" TextWrapping="Wrap" Text="정렬이나 거리 조정 없이 지금 자세 그대로 잽니다. 지금 자세를 시작점으로 삼아 툴 자세를 유지한 채, 아래에 넣은 툴 X·Y 거리만큼 옮겨 가며 시작점 → 점1 → 점2 → 점3 → 점4 → 시작점을 재고, 모은 점들을 평면 하나에 맞춰 벗어난 양을 냅니다. 레이저가 주름·비드에 걸리면 그대로 굴곡으로 잡히니 평평한 자리를 넣으세요. 끝나면 시작 자세로 돌아옵니다. 결과는 로그와 로그 폴더의 region-flatness-날짜.csv 에 남습니다." />
                             <WrapPanel>
                                 <StackPanel Margin="0,0,8,6"><TextBlock Classes="axis" Text="점1 X(mm)" /><NumericUpDown Value="{Binding FlatP1X}" Minimum="-400" Maximum="400" Increment="10" FormatString="0" Width="110" IsEnabled="{Binding !FlatRunning}" /></StackPanel>

@@ -63,6 +63,11 @@ public sealed partial class LaserViewModel : ViewModelBase
     [ObservableProperty] private bool _flatOk;
     private CancellationTokenSource? _flatCts;
     public ObservableCollection<string> FlatLog { get; } = new();
+    private readonly List<HD.AMR.App.Service.Inspection.RegionFlatnessManualPoint> _flatManual = new();
+    public string FlatManualCountText => $"측정한 자리: {_flatManual.Count}곳";
+    public bool CanMeasureFlatManual => IsConnected && CobotConnected && !Calibrating && !Applying && !FlatRunning
+        && _flatManual.Count < HD.AMR.App.Service.Inspection.RegionFlatnessRoutine.MaxManualPoints;
+    public bool CanComputeFlatManual => !FlatRunning && _flatManual.Count >= HD.AMR.App.Service.Inspection.RegionFlatnessAnalyzer.MinPositions;
     // TCP 캘리브레이션
     private readonly TcpTouchCalibrator _tcpCal = new();
     [ObservableProperty] private int _tcpModeIndex;          // 0 기준Z 고정, 1 h 고정
@@ -145,6 +150,7 @@ public sealed partial class LaserViewModel : ViewModelBase
         CaptureHeadPlaneCommand.NotifyCanExecuteChanged(); WriteTcpToolCommand.NotifyCanExecuteChanged();
         ApplyCalibrationCommand.NotifyCanExecuteChanged();
         StartRegionFlatnessCommand.NotifyCanExecuteChanged();
+        MeasureFlatPointCommand.NotifyCanExecuteChanged(); ComputeFlatManualCommand.NotifyCanExecuteChanged();
     }
 
     private static string FormatHex(byte[]? data)
@@ -262,6 +268,50 @@ public sealed partial class LaserViewModel : ViewModelBase
         }
         catch (Exception ex) { FlatOk = false; FlatMsg = $"예기치 못한 오류: {ex.Message}"; }
         finally { FlatRunning = false; _flatCts.Dispose(); _flatCts = null; }
+    }
+    // 수동 측정 — 코봇은 사용자가 직접 옮기고, 자리마다 '지금 자리 측정'을 누른다.
+    [RelayCommand(CanExecute = nameof(CanMeasureFlatManual))]
+    private async Task MeasureFlatPoint()
+    {
+        FlatRunning = true; FlatMsg = null;
+        _flatCts = new CancellationTokenSource();
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var routine = scope.ServiceProvider.GetRequiredService<HD.AMR.App.Service.Inspection.RegionFlatnessRoutine>();
+            var (point, msg) = await routine.MeasureHereAsync(_flatManual.Count + 1, _flatManual.FirstOrDefault(), FlatSamples, 1,
+                m => Dispatcher.UIThread.Post(() => FlatLog.Add(m)), _flatCts.Token);
+            if (point is not null) _flatManual.Add(point);
+            FlatOk = point is not null;
+            FlatMsg = point is not null
+                ? $"점{point.Number} 측정 완료 — 지금까지 {_flatManual.Count}자리. 코봇을 다음 자리로 옮기고 다시 누르세요(4자리 이상이면 계산 가능)."
+                : msg;
+        }
+        catch (Exception ex) { FlatOk = false; FlatMsg = $"예기치 못한 오류: {ex.Message}"; }
+        finally { FlatRunning = false; _flatCts.Dispose(); _flatCts = null; NotifyFlatManual(); }
+    }
+    [RelayCommand(CanExecute = nameof(CanComputeFlatManual))]
+    private void ComputeFlatManual()
+    {
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            var routine = scope.ServiceProvider.GetRequiredService<HD.AMR.App.Service.Inspection.RegionFlatnessRoutine>();
+            var run = routine.ComputeManual(_flatManual.ToList(), FlatSamples, m => FlatLog.Add(m));
+            FlatOk = run.Success;
+            FlatMsg = run.Success ? run.Message + (run.CsvPath is { } p ? $" — 기록: {p}" : "") : $"실패: {run.Message}";
+        }
+        catch (Exception ex) { FlatOk = false; FlatMsg = $"예기치 못한 오류: {ex.Message}"; }
+    }
+    [RelayCommand]
+    private void ClearFlatManual()
+    {
+        _flatManual.Clear(); FlatLog.Clear(); FlatMsg = null; NotifyFlatManual();
+    }
+    private void NotifyFlatManual()
+    {
+        OnPropertyChanged(nameof(FlatManualCountText));
+        MeasureFlatPointCommand.NotifyCanExecuteChanged(); ComputeFlatManualCommand.NotifyCanExecuteChanged();
     }
     [RelayCommand]
     private async Task AbortRegionFlatness()

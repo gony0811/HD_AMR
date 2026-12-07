@@ -1,3 +1,4 @@
+using HD.AMR.App.Communication;
 using HD.AMR.App.Service.Inspection;
 
 namespace HD.AMR.Tests;
@@ -149,6 +150,56 @@ public class RegionFlatnessTests
         var r = RegionFlatnessAnalyzer.Analyze(obs);
         Assert.True(r.Valid);
         Assert.Equal(0.0, r.PvMm, 6);
+    }
+
+    [Fact]
+    public void ManualObs_FlatWall_ZeroPv_EvenWhenToolRotatesBetweenPoints()
+    {
+        // 벽 = 베이스 X = -1800 평면. 툴 -Z 가 벽(-X)을 본다 → 툴 Z 축 = 베이스 +X.
+        // 자리마다 위치와 자세(벽 법선 둘레 회전 + 약간의 기울임)가 다르다. 레이저 거리는 기하로 계산한다.
+        const double wallX = -1800;
+        // 자리 = 기준 자세에서 툴 좌표로 옮기고 돌린 것(rz = 빔 둘레 회전은 크게, rx·ry 기울임은 작게).
+        var anchor = new[] { -1450.0, 0, 0, 0, 90, 0 };
+        var poses = new[]
+        {
+            anchor,
+            FrameMath.FromFrame(new[] { 5.0, 170, 2, 0, 0, 15 }, anchor),
+            FrameMath.FromFrame(new[] { -180.0, 160, -2, 0.5, -0.4, -10 }, anchor),
+            FrameMath.FromFrame(new[] { -170.0, -20, 1, -0.3, 0.6, 25 }, anchor),
+            FrameMath.FromFrame(new[] { -90.0, 80, 0, 0, 0, 0 }, anchor),
+        };
+        var pts = new List<RegionFlatnessManualPoint>();
+        for (int i = 0; i < poses.Length; i++)
+        {
+            var dist = new double?[3];
+            for (int ch = 0; ch < 3; ch++)
+            {
+                var o = FrameMath.FromFrame(new[] { Heads[ch].X, Heads[ch].Y, 0.0, 0, 0, 0 }, poses[i]);
+                var far = FrameMath.FromFrame(new[] { Heads[ch].X, Heads[ch].Y, -1.0, 0, 0, 0 }, poses[i]);
+                double dx = far[0] - o[0];                       // 빔(툴 -Z) 방향의 베이스 X 성분
+                dist[ch] = (wallX - o[0]) / dx + ch * 0.4;       // 채널 영점 차 포함
+            }
+            pts.Add(new RegionFlatnessManualPoint(i + 1, poses[i], dist));
+        }
+        var r = RegionFlatnessAnalyzer.Analyze(RegionFlatnessRoutine.ManualObs(pts, Heads, beamAlongPlusZ: false), -1);
+        Assert.True(r.Valid, r.Reason);
+        Assert.True(r.PvMm < 0.01, $"pv={r.PvMm}");
+        Assert.True(RegionFlatnessRoutine.AngleBetweenDeg(poses[0], poses[1]) > 5);
+    }
+
+    [Fact]
+    public void ToObsFromPose_SameOrientation_MatchesToObs()
+    {
+        var anchor = new[] { -1450.0, 20, -48, -27, 88.6, -27.2 };
+        var here = FrameMath.FromFrame(new[] { 30.0, -70, 2.5, 0, 0, 0 }, anchor);
+        var dist = new double?[] { 331.2, null, 330.4 };
+        var a = RegionFlatnessRoutine.ToObs(1, FrameMath.ToFrame(here, anchor), Heads, dist, false).ToList();
+        var b = RegionFlatnessRoutine.ToObsFromPose(1, here, anchor, Heads, dist, false).ToList();
+        Assert.Equal(a.Count, b.Count);
+        for (int i = 0; i < a.Count; i++)
+        {
+            Assert.Equal(a[i].X, b[i].X, 6); Assert.Equal(a[i].Y, b[i].Y, 6); Assert.Equal(a[i].Depth, b[i].Depth, 6);
+        }
     }
 
     [Fact]

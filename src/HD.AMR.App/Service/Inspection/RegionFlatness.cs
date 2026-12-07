@@ -170,6 +170,9 @@ public sealed record RegionFlatnessRun(
         => new(false, message, null, Array.Empty<string>(), null, returned, null);
 }
 
+/// <summary>수동 측정의 한 자리 — 그때의 TCP 자세(베이스)와 레이저 3채널 중앙값(mm, 범위 밖이면 null).</summary>
+public sealed record RegionFlatnessManualPoint(int Number, double[] Pose, double?[] Distances);
+
 /// <summary>
 /// 구역 평탄도 측정 루틴 — 지금 자세(평탄면 정렬·거리 조정을 마친 중앙)를 기준으로, 툴 자세를 그대로 둔 채
 /// 툴 X/Y 로 옮겨 가며 <b>중앙 → 모서리 4곳 → 중앙</b>에서 레이저 3채널을 재고, 모은 점들을 평면 하나에 맞춰
@@ -250,6 +253,127 @@ public sealed class RegionFlatnessRoutine
         for (int ch = 0; ch < heads.Count && ch < distances.Count; ch++)
             if (distances[ch] is { } d && double.IsFinite(d))
                 yield return new RegionFlatnessObs(position, ch + 1, rel[0] + heads[ch].X, rel[1] + heads[ch].Y, d + s * rel[2]);
+    }
+
+    /// <summary>
+    /// 한 자리의 레이저 점들 → 측정점(자세가 달라도 되는 판). 레이저가 닿은 점을 지금 TCP 자세(<paramref name="here"/>)에서
+    /// 베이스로 옮긴 뒤 기준 자세(<paramref name="anchor"/>) 툴 좌표로 다시 본다 — 손으로 옮기다 툴이 조금 돌아가도 맞는다.
+    /// 툴 자세가 같으면 <see cref="ToObs"/> 와 같은 값이다.
+    /// </summary>
+    public static IEnumerable<RegionFlatnessObs> ToObsFromPose(int position, double[] here, double[] anchor,
+        IReadOnlyList<(double X, double Y)> heads, IReadOnlyList<double?> distances, bool beamAlongPlusZ)
+    {
+        double s = beamAlongPlusZ ? 1.0 : -1.0;
+        for (int ch = 0; ch < heads.Count && ch < distances.Count; ch++)
+            if (distances[ch] is { } d && double.IsFinite(d))
+            {
+                var hitBase = FrameMath.FromFrame(new[] { heads[ch].X, heads[ch].Y, s * d, 0.0, 0.0, 0.0 }, here);
+                var hit = FrameMath.ToFrame(hitBase, anchor);
+                yield return new RegionFlatnessObs(position, ch + 1, hit[0], hit[1], s * hit[2]);
+            }
+    }
+
+    /// <summary>수동 측정의 자리 수 한계.</summary>
+    public const int MaxManualPoints = 12;
+
+    /// <summary>
+    /// 수동 측정 한 자리 — 로봇은 움직이지 않는다. 지금 TCP 자세와 레이저 3채널 중앙값을 읽어 돌려준다(실패면 Point=null).
+    /// 사용자가 코봇을 직접 옮긴 뒤 자리마다 한 번씩 부른다.
+    /// </summary>
+    public async Task<(RegionFlatnessManualPoint? Point, string Message)> MeasureHereAsync(int number, RegionFlatnessManualPoint? first,
+        int samplesPerPoint, int tool, Action<string>? progress, CancellationToken ct)
+    {
+        if (!_laser.IsConnected) return (null, "레이저 변위센서 미연결.");
+        if (!_cobot.IsConnected) return (null, "코봇 RPC 미연결.");
+        int samples = Math.Clamp(samplesPerPoint, 3, 50);
+        try
+        {
+            if (!await _laser.WaitForStableReadingsAsync(100, 3000, ct))
+                Log(progress, $"점{number}: 판독이 아직 흔들립니다 — 그대로 측정합니다.");
+            var before = await _cobot.Rpc.GetTcpPoseInBaseAsync(tool, ct);
+            var noise = LaserNoiseAnalyzer.Analyze(await _laser.CaptureSamplesAsync(samples, 100, ct), 3);
+            var dist = new double?[3];
+            foreach (var c in noise.Channels)
+                if (c.Channel is >= 1 and <= 3 && c.ValidSamples * 2 >= Math.Max(1, c.Samples))
+                    dist[c.Channel - 1] = c.Median;
+            var here = await _cobot.Rpc.GetTcpPoseInBaseAsync(tool, ct);
+            double moved = Math.Sqrt(Math.Pow(here[0] - before[0], 2) + Math.Pow(here[1] - before[1], 2) + Math.Pow(here[2] - before[2], 2));
+            if (moved > 0.5) return (null, $"점{number}: 재는 동안 코봇이 {moved:0.0}mm 움직였습니다 — 멈춘 뒤 다시 누르세요.");
+            if (dist.All(v => v is null)) return (null, $"점{number}: 레이저 3채널 모두 측정 범위 밖입니다.");
+
+            var p = new RegionFlatnessManualPoint(number, here, dist);
+            var rel = FrameMath.ToFrame(here, first?.Pose ?? here);
+            double turn = first is null ? 0 : AngleBetweenDeg(first.Pose, here);
+            var msg = $"점{number}: CH1={F(dist[0])}, CH2={F(dist[1])}, CH3={F(dist[2])} mm — 베이스 [{here[0]:0.0}, {here[1]:0.0}, {here[2]:0.0}]"
+                + (first is null ? " (기준 자리)" : $", 점1 기준 툴 X {rel[0]:+0.0;-0.0}, Y {rel[1]:+0.0;-0.0}, Z {rel[2]:+0.0;-0.0}")
+                + (turn > 1.0 ? $" ⚠ 툴 자세가 점1과 {turn:0.0}° 다릅니다(계산에는 반영)" : "");
+            Log(progress, msg);
+            return (p, msg);
+        }
+        catch (OperationCanceledException) { return (null, "중단."); }
+        catch (Exception ex) { return (null, $"점{number} 측정 실패: {ex.Message}"); }
+
+        static string F(double? v) => v is { } x ? x.ToString("0.000", CultureInfo.InvariantCulture) : "—";
+    }
+
+    /// <summary>수동으로 모은 자리들 → 측정점(점1 자세의 툴 좌표 기준).</summary>
+    public static List<RegionFlatnessObs> ManualObs(IReadOnlyList<RegionFlatnessManualPoint> points,
+        IReadOnlyList<(double X, double Y)> heads, bool beamAlongPlusZ)
+    {
+        var obs = new List<RegionFlatnessObs>();
+        if (points.Count == 0) return obs;
+        for (int i = 0; i < points.Count; i++)
+            obs.AddRange(ToObsFromPose(i, points[i].Pose, points[0].Pose, heads, points[i].Distances, beamAlongPlusZ));
+        return obs;
+    }
+
+    /// <summary>수동으로 모은 자리들로 평탄도를 계산해 로그·CSV 에 남긴다.</summary>
+    public RegionFlatnessRun ComputeManual(IReadOnlyList<RegionFlatnessManualPoint> points, int samplesPerPoint, Action<string>? progress)
+    {
+        if (points.Count < RegionFlatnessAnalyzer.MinPositions)
+            return RegionFlatnessRun.Fail($"측정한 자리 {points.Count}곳 — {RegionFlatnessAnalyzer.MinPositions}곳 이상 재야 계산됩니다.");
+        var anchor = points[0].Pose;
+        var rels = points.Select(p => FrameMath.ToFrame(p.Pose, anchor)).ToList();
+        var names = points.Select((p, i) => i == 0 ? "점1(기준)" : $"점{p.Number}({rels[i][0]:+0;-0;0}, {rels[i][1]:+0;-0;0})").ToList();
+        var obs = ManualObs(points, _laser.HeadOffsetsMm, _laser.Settings.BeamAlongPlusZ);
+        var result = RegionFlatnessAnalyzer.Analyze(obs, centerPosition: -1);
+        if (!result.Valid)
+        {
+            Log(progress, $"계산 불가 — {result.Reason}");
+            return new RegionFlatnessRun(false, result.Reason ?? "계산 불가", result, names, null, true, null);
+        }
+        var summary =
+            $"평탄도 P-V {result.PvMm:0.000}mm (RMS {result.RmsMm:0.000}mm, 자리별 P-V {result.PositionPvMm:0.000}mm), " +
+            $"면 기울기 X {result.TiltXDeg:+0.000;-0.000}° · Y {result.TiltYDeg:+0.000;-0.000}° — 수동 {points.Count}자리";
+        Log(progress, "결과 — " + summary);
+        Log(progress, "자리별 편차(+ = 들어감): " + string.Join(", ",
+            result.PositionDeviationMm.Select((v, i) => $"{names[Math.Min(i, names.Count - 1)]} {v:+0.000;-0.000}")));
+
+        string? csv = null;
+        try
+        {
+            var offsets = rels.Skip(1).Select(r => (Math.Round(r[0], 1), Math.Round(r[1], 1))).ToList();
+            var note = $"manual {points.Count}pts: " + string.Join(" ", names.Select((nm, i) =>
+                $"{nm}={(i < result.PositionDeviationMm.Count ? result.PositionDeviationMm[i].ToString("+0.000;-0.000", CultureInfo.InvariantCulture) : "")}"));
+            csv = AppendCsv(offsets, Math.Clamp(samplesPerPoint, 3, 50), anchor, result, null, obs.Count, note);
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "[구역 평탄도] CSV 기록 실패"); }
+        return new RegionFlatnessRun(true, summary, result, names, null, true, csv);
+    }
+
+    private void Log(Action<string>? progress, string msg)
+    {
+        _logger.LogInformation("[구역 평탄도] {Msg}", msg);
+        progress?.Invoke(msg);
+    }
+
+    /// <summary>두 자세의 툴 방향 차이(도).</summary>
+    public static double AngleBetweenDeg(double[] a, double[] b)
+    {
+        var r = FrameMath.ToFrame(b, a);
+        var m = FrameMath.PoseToMatrix(new[] { 0.0, 0.0, 0.0, r[3], r[4], r[5] });
+        double c = Math.Clamp((m[0, 0] + m[1, 1] + m[2, 2] - 1.0) / 2.0, -1.0, 1.0);
+        return Math.Acos(c) * 180.0 / Math.PI;
     }
 
     public async Task<RegionFlatnessRun> RunAsync(RegionFlatnessOptions options, Action<string>? progress, CancellationToken ct)
@@ -420,7 +544,7 @@ public sealed class RegionFlatnessRoutine
         return sb.ToString();
     }
 
-    private string AppendCsv(IReadOnlyList<(double X, double Y)> offsets, int samples, double[] anchor, RegionFlatnessResult r, double? repeatMm, int points)
+    private string AppendCsv(IReadOnlyList<(double X, double Y)> offsets, int samples, double[] anchor, RegionFlatnessResult r, double? repeatMm, int points, string? note = null)
     {
         var now = DateTime.Now;
         Directory.CreateDirectory(_dir);
@@ -429,7 +553,7 @@ public sealed class RegionFlatnessRoutine
         using var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         using var w = new StreamWriter(fs, new UTF8Encoding(false));
         if (isNew) w.WriteLine(CsvHeader);
-        w.WriteLine(FormatCsvLine(now, offsets, samples, anchor, r, repeatMm, points));
+        w.WriteLine(FormatCsvLine(now, offsets, samples, anchor, r, repeatMm, points, note));
         return path;
     }
 }
